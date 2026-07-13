@@ -1,0 +1,18 @@
+#!/bin/sh
+# SottoVoce sidecar launcher (ADR-6).
+#
+# Tauri's externalBin mechanism invokes this thin shell script in place of
+# the real PyInstaller onedir binary, so we can resolve between the bundled
+# Resources path (packaged .app) and the backend/dist path (local dev),
+# without needing two separate externalBin entries or a build-time symlink.
+set -eu
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+BUNDLED="$DIR/../Resources/sidecar-dist/sottovoce/sottovoce"
+DEV="$DIR/../../../backend/dist/sottovoce/sottovoce"
+
+if [ -x "$BUNDLED" ]; then
+  exec "$BUNDLED" "$@"
+fi
+
+exec "$DEV" "$@"

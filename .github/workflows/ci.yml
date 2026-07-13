@@ -1,0 +1,130 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: |
+          pip install -e ".[dev]"
+          pip install --no-deps mlx-whisper==0.4.3
+
+      - name: Fetch VAD asset
+        working-directory: backend
+        run: python ../scripts/fetch_assets.py
+
+      - name: ruff
+        working-directory: backend
+        run: ruff check src tests
+
+      - name: mypy --strict
+        working-directory: backend
+        run: mypy
+
+      - name: ruff (scripts)
+        # scripts/ is not under backend/ -- mirrors the Makefile lint
+        # recipe's `ruff check backend/src backend/tests scripts`, split
+        # into its own step here for clearer CI reporting. Runs from the
+        # repo root (this job sets no job-level working-directory default,
+        # and this step overrides none), same as the Makefile invocation.
+        run: ruff check scripts
+
+      - name: mypy --strict (scripts/e2e_smoke.py)
+        # scripts/e2e_smoke.py imports the sottovoce package but lives
+        # outside backend/'s own mypy config (packages = ["sottovoce"]),
+        # so it needs MYPYPATH pointed at backend/src to resolve that
+        # import as first-party instead of an untyped third-party one --
+        # exactly what the Makefile's `MYPYPATH=backend/src ... mypy
+        # --strict scripts/e2e_smoke.py` does.
+        env:
+          MYPYPATH: backend/src
+        run: mypy --strict scripts/e2e_smoke.py
+
+      - name: pytest
+        working-directory: backend
+        # No models/binaries are downloaded in this job -- tests marked
+        # @pytest.mark.integration auto-skip when their required asset is
+        # absent (SPEC §7), so `-m "not integration"` is belt-and-suspenders
+        # on top of that, not the only thing keeping model-dependent tests
+        # from running here.
+        #
+        # GitHub-hosted macOS arm64 runners are Apple Virtualization
+        # Framework VMs with no usable Metal GPU device
+        # (mlx-community/mlx#3148) -- if this step ever fails at
+        # *collection* time (not a normal assertion failure) because
+        # importing mlx.core crashes headless, the fix is to add
+        # `--ignore=tests/test_asr_engine.py --ignore=tests/test_llm_engine.py`
+        # here. Not preemptively applied: not observed to be necessary, and
+        # dropping real test coverage without evidence it's needed is worse
+        # than a red run that tells us it is.
+        run: pytest -q -m "not integration"
+
+  frontend:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: npm ci
+        working-directory: frontend
+        run: npm ci
+
+      - name: npm run build (tsc --noEmit + vite build)
+        working-directory: frontend
+        run: npm run build
+
+      - name: vitest
+        working-directory: frontend
+        run: npm run test
+
+      - name: eslint
+        working-directory: frontend
+        run: npm run lint
+
+      - name: Rust toolchain components
+        run: rustup component add clippy rustfmt
+
+      - name: Sidecar resources placeholder
+        # tauri.conf.json's bundle.resources maps backend/dist/sottovoce/
+        # (produced by `make sidecar`, PyInstaller) into the bundle. This
+        # job never builds the sidecar (no model downloads, no dmg build in
+        # CI per SPEC §8 WP11) but tauri-build's build.rs validates that the
+        # resources source path exists on every `cargo build`/`cargo
+        # test`/`cargo check`, not only when actually bundling -- an empty
+        # placeholder is enough to satisfy that check for lint/test.
+        run: mkdir -p backend/dist/sottovoce
+
+      - name: cargo test
+        working-directory: frontend/src-tauri
+        run: cargo test
+
+      - name: cargo clippy
+        working-directory: frontend/src-tauri
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: cargo fmt --check
+        working-directory: frontend/src-tauri
+        run: cargo fmt --check
+
+  grep-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Forbidden-pattern grep gate (SPEC §7)
+        run: make grep-gate

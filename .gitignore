@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+backend/build/
+backend/dist/
+
+# Node
+node_modules/
+frontend/dist/
+
+# Rust / Tauri
+frontend/src-tauri/target/
+frontend/src-tauri/binaries/*
+!frontend/src-tauri/binaries/sottovoce-daemon-aarch64-apple-darwin
+frontend/src-tauri/gen/
+
+# Assets fetched at setup (not vendored)
+backend/src/sottovoce/vad/silero_vad.onnx
+fixtures/italian_30s.wav
+
+# OS
+.DS_Store

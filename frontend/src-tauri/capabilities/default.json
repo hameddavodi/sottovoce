@@ -1,0 +1,76 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Core capability for the overlay and main windows: window/event/tray baseline, sidecar + brew shell execution, dialog save, glossary fs scope, and settings store.",
+  "windows": [
+    "overlay",
+    "main"
+  ],
+  "permissions": [
+    "core:default",
+    {
+      "identifier": "shell:allow-execute",
+      "allow": [
+        {
+          "name": "binaries/sottovoce-daemon",
+          "sidecar": true,
+          "args": true
+        },
+        {
+          "name": "/opt/homebrew/bin/brew",
+          "args": [
+            "install",
+            "--cask",
+            "blackhole-2ch"
+          ]
+        },
+        {
+          "name": "/usr/bin/osascript",
+          "args": true
+        }
+      ]
+    },
+    {
+      "identifier": "shell:allow-spawn",
+      "allow": [
+        {
+          "name": "binaries/sottovoce-daemon",
+          "sidecar": true,
+          "args": true
+        },
+        {
+          "name": "/opt/homebrew/bin/brew",
+          "args": [
+            "install",
+            "--cask",
+            "blackhole-2ch"
+          ]
+        },
+        {
+          "name": "/usr/bin/osascript",
+          "args": true
+        }
+      ]
+    },
+    "dialog:default",
+    "fs:default",
+    {
+      "identifier": "fs:scope",
+      "allow": [
+        {
+          "path": "$APPDATA"
+        },
+        {
+          "path": "$APPDATA/**"
+        },
+        {
+          "path": "$HOME/Library/Application Support/SottoVoce"
+        },
+        {
+          "path": "$HOME/Library/Application Support/SottoVoce/**"
+        }
+      ]
+    },
+    "store:default"
+  ]
+}

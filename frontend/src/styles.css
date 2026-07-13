@@ -1,0 +1,23 @@
+@import "tailwindcss";
+/* Directive-approved WP10 exception (styles.css is otherwise WP4-owned):
+   key `dark:` off an explicit data-theme attribute instead of only
+   prefers-color-scheme, so Main.tsx's settings.theme override ("light"/
+   "dark", not just "auto") actually takes effect. Main.tsx writes the
+   *resolved* theme to document.documentElement.dataset.theme. Audited
+   2026-07-13: no other window (Overlay.tsx/SubtitleBar.tsx) uses `dark:`,
+   so no other window regresses to permanently-light from this change. */
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  /* Overlay window is transparent:true at the OS level; a transparent body
+     avoids a white flash before the first paint on both windows. */
+  background: transparent;
+  color-scheme: light dark;
+}

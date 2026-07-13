@@ -1,0 +1,83 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sottovoce"
+version = "1.0.0"
+description = "Live Italian-to-English meeting subtitles, 100% on-device (Apple Silicon / MLX)"
+readme = "../README.md"
+requires-python = ">=3.12,<3.13"
+license = { text = "MIT" }
+dependencies = [
+    # NOTE: mlx-whisper is NOT listed here. It declares `torch` as a dependency
+    # but only imports it in mlx_whisper/torch_whisper.py (weight conversion,
+    # never used at runtime). It is installed with `pip install --no-deps
+    # mlx-whisper==0.4.3` by `make setup`; its real runtime deps are below.
+    "mlx==0.32.0",
+    "mlx-lm==0.31.3",
+    "numpy==2.4.6",  # numba 0.66.0 requires numpy<2.5
+    "onnxruntime==1.27.0",
+    "huggingface_hub==1.23.0",
+    "websockets==16.1",
+    "psutil==7.2.2",
+    # real runtime deps of mlx-whisper 0.4.3 (torch deliberately excluded)
+    "numba==0.66.0",
+    "scipy==1.18.0",
+    "tiktoken==0.13.0",
+    "more-itertools==11.1.0",
+    "tqdm==4.68.4",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==9.1.1",
+    "pytest-asyncio==1.4.0",
+    "ruff==0.15.21",
+    "mypy==2.2.0",
+    "pyinstaller==6.21.0",
+]
+
+[project.scripts]
+sottovoce = "sottovoce.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+sottovoce = ["vad/silero_vad.onnx"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+mypy_path = "src"
+packages = ["sottovoce"]
+
+[[tool.mypy.overrides]]
+module = [
+    "mlx.*",
+    "mlx_lm.*",
+    "mlx_whisper.*",
+    "onnxruntime.*",
+    "numba.*",
+    "scipy.*",
+    "huggingface_hub.*",
+    "psutil.*",
+    "tqdm.*",
+]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+markers = [
+    "integration: requires downloaded models or external binaries; skipped when assets are absent",
+]
