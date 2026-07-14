@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tauri::Manager;
 
-use state::{AppState, RestartFlag, ShutdownFlag};
+use state::{AppState, ShutdownFlag};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -19,7 +19,6 @@ pub fn run() {
         .plugin(tauri_plugin_store::Builder::new().build())
         .manage(AppState::new())
         .manage(ShutdownFlag(AtomicBool::new(false)))
-        .manage(RestartFlag(AtomicBool::new(false)))
         .invoke_handler(tauri::generate_handler![
             commands::get_backend_info,
             commands::set_click_through,
@@ -27,6 +26,7 @@ pub fn run() {
             commands::save_glossary,
             commands::export_transcript,
             commands::install_blackhole,
+            commands::check_blackhole_installed,
             commands::restart_backend,
             commands::microphone_status,
             commands::open_mic_settings,

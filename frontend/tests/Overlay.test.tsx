@@ -224,4 +224,112 @@ describe("Overlay", () => {
     });
     expect(socket.sent).toEqual([JSON.stringify({ type: "start", source: { kind: "mic" } })]);
   });
+
+  async function mountOpenSocket(): Promise<FakeSocket> {
+    render(<Overlay />);
+    await waitFor(() => expect(FakeSocket.instances.length).toBe(1));
+    const socket = FakeSocket.instances[0];
+    await waitFor(() => expect(socket.readyState).toBe(1));
+    return socket;
+  }
+
+  function sendEvent(socket: FakeSocket, event: unknown): void {
+    socket.onmessage?.({ data: JSON.stringify(event) });
+  }
+
+  it("clears the previous session's subtitles on a stop→start (new session's seq 0 renders, fix 1)", async () => {
+    const socket = await mountOpenSocket();
+
+    await act(async () => {
+      sendEvent(socket, { type: "status", state: "running" });
+      sendEvent(socket, {
+        type: "subtitle", seq: 0, tier: "refined", it: "uno", en: "Session one A",
+        t_start: 0, t_end: 1, speaker_energy: 0.5,
+      });
+      sendEvent(socket, {
+        type: "subtitle", seq: 1, tier: "refined", it: "due", en: "Session one B",
+        t_start: 1, t_end: 2, speaker_energy: 0.5,
+      });
+    });
+    await waitFor(() => expect(screen.getByText("Session one B")).toBeTruthy());
+
+    // Stop, then start again: the backend restarts seq at 0. The retained old
+    // list must be cleared so the new raw seq 0 renders instead of being
+    // dropped by an old refined at the same seq.
+    await act(async () => {
+      sendEvent(socket, { type: "status", state: "stopped" });
+      sendEvent(socket, { type: "status", state: "running" });
+      sendEvent(socket, {
+        type: "subtitle", seq: 0, tier: "raw", it: "nuovo", en: "New session line",
+        t_start: 0, t_end: 1, speaker_energy: 0.5,
+      });
+    });
+
+    await waitFor(() => expect(screen.getByText("New session line")).toBeTruthy());
+    expect(screen.queryByText("Session one A")).toBeNull();
+    expect(screen.queryByText("Session one B")).toBeNull();
+  });
+
+  it("clears the transcript/subtitles on an idle→running transition after a daemon-restart hello (fix 3)", async () => {
+    const socket = await mountOpenSocket();
+
+    await act(async () => {
+      sendEvent(socket, { type: "status", state: "running" });
+      sendEvent(socket, {
+        type: "subtitle", seq: 0, tier: "refined", it: "vecchio", en: "Old session",
+        t_start: 0, t_end: 1, speaker_energy: 0.5,
+      });
+    });
+    await waitFor(() => expect(screen.getByText("Old session")).toBeTruthy());
+
+    // A hello after a daemon restart overwrites the previous state with "idle";
+    // the following running must still be treated as a fresh session.
+    await act(async () => {
+      sendEvent(socket, { type: "hello", version: "1.0.0", models_ready: true, state: "idle" });
+      sendEvent(socket, { type: "status", state: "running" });
+      sendEvent(socket, {
+        type: "subtitle", seq: 0, tier: "raw", it: "fresco", en: "Fresh after restart",
+        t_start: 0, t_end: 1, speaker_energy: 0.5,
+      });
+    });
+
+    await waitFor(() => expect(screen.getByText("Fresh after restart")).toBeTruthy());
+    expect(screen.queryByText("Old session")).toBeNull();
+  });
+
+  it("surfaces a backend error event even while idle (fix 2)", async () => {
+    const socket = await mountOpenSocket();
+
+    await act(async () => {
+      sendEvent(socket, { type: "error", code: "capture_failed", message: "microphone busy" });
+    });
+
+    await waitFor(() => expect(screen.getByText("microphone busy")).toBeTruthy());
+    // Still idle — the error is visible without ever having reached running.
+    expect(screen.getByText("Idle")).toBeTruthy();
+  });
+
+  it("does not send start in device mode with no device chosen, and surfaces a visible error (fix 6)", async () => {
+    hoisted.settingsOverride = {
+      fontSize: 24,
+      dual: false,
+      theme: "auto",
+      clickThrough: false,
+      sourceKind: "device",
+      deviceIndex: null,
+    };
+    const socket = await mountOpenSocket();
+    await waitFor(() => expect(hoisted.listenHandlers.has("tray-toggle-run")).toBe(true));
+    await waitFor(() =>
+      expect(hoisted.invokeCalls.some((c) => c.cmd === "set_click_through")).toBe(true),
+    );
+
+    socket.sent = [];
+    await act(async () => {
+      hoisted.listenHandlers.get("tray-toggle-run")?.({ payload: undefined });
+    });
+
+    expect(socket.sent).toEqual([]);
+    await waitFor(() => expect(screen.getByText(/no capture device selected/i)).toBeTruthy());
+  });
 });

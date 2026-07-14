@@ -14,9 +14,12 @@ export type DownloadProgressInfo = Omit<DownloadProgressEvent, "type">;
  * and audio-device steps — all WS traffic (`download_models`, `list_devices`)
  * is owned and sent by `Main`'s single `BackendSocket` (amended SPEC §6
  * ruling). The BlackHole installer is the one self-contained piece: it talks
- * directly to the Rust `install_blackhole` command and the
- * `blackhole-install-output`/`blackhole-install-done` Tauri events, since
- * that flow has nothing to do with the WS protocol.
+ * directly to the Rust `install_blackhole`/`check_blackhole_installed`
+ * commands and the `blackhole-install-output`/`blackhole-terminal-opened`
+ * Tauri events, since that flow has nothing to do with the WS protocol.
+ * `blackhole-terminal-opened(success)` means only that Terminal was opened
+ * with the brew command — the install itself finishes in Terminal, so the
+ * user must click Verify (which runs `check_blackhole_installed`) to confirm.
  */
 export interface OnboardingProps {
   modelsReady: boolean;
@@ -120,7 +123,21 @@ function ModelDownloadStep({
   );
 }
 
-type BlackholeInstallState = "idle" | "installing" | "success" | "failed";
+/**
+ * `installing`  → invoked `install_blackhole`, waiting for Terminal to open.
+ * `awaiting_verify` → Terminal opened; the user finishes the brew install
+ *   there, then clicks Verify.
+ * `verifying`   → running `check_blackhole_installed`.
+ * `success`     → verified installed (the ONLY path that reaches success).
+ * `failed`      → Terminal could not be opened; show manual instructions.
+ */
+type BlackholeInstallState =
+  | "idle"
+  | "installing"
+  | "awaiting_verify"
+  | "verifying"
+  | "success"
+  | "failed";
 
 /** Mirrors `permissions::microphone_status`'s Rust-side contract verbatim. */
 type MicrophoneStatus = "authorized" | "denied" | "restricted" | "not_determined";
@@ -133,6 +150,7 @@ interface AudioStepProps {
 function AudioStep({ devices, onListDevices }: AudioStepProps) {
   const [installState, setInstallState] = useState<BlackholeInstallState>("idle");
   const [logLines, setLogLines] = useState<string[]>([]);
+  const [verifyNote, setVerifyNote] = useState<string | null>(null);
   const [micStatus, setMicStatus] = useState<MicrophoneStatus | null>(null);
 
   const refreshMicStatus = useCallback(() => {
@@ -163,21 +181,38 @@ function AudioStep({ devices, onListDevices }: AudioStepProps) {
   }
 
   useEffect(() => {
+    // Cancelled-flag cleanup (mirrors ws.ts's connect/close): AudioStep
+    // remounts on every tab switch, so a `unlisten?.()`-only cleanup that runs
+    // before listen() resolves would leak the listener. Dispose the handle the
+    // moment it arrives if we were already cancelled.
+    let cancelled = false;
     let unlistenOutput: (() => void) | undefined;
-    let unlistenDone: (() => void) | undefined;
+    let unlistenOpened: (() => void) | undefined;
     void listen<string>("blackhole-install-output", (event) => {
       setLogLines((prev) => [...prev, event.payload]);
     }).then((fn) => {
+      if (cancelled) {
+        fn();
+        return;
+      }
       unlistenOutput = fn;
     });
-    void listen<boolean>("blackhole-install-done", (event) => {
-      setInstallState(event.payload ? "success" : "failed");
+    // `success` here means ONLY that Terminal opened with the brew command —
+    // NOT that the install finished. The user completes it in Terminal, then
+    // clicks Verify (handleVerify) to confirm via check_blackhole_installed.
+    void listen<{ success: boolean }>("blackhole-terminal-opened", (event) => {
+      setInstallState(event.payload.success ? "awaiting_verify" : "failed");
     }).then((fn) => {
-      unlistenDone = fn;
+      if (cancelled) {
+        fn();
+        return;
+      }
+      unlistenOpened = fn;
     });
     return () => {
+      cancelled = true;
       unlistenOutput?.();
-      unlistenDone?.();
+      unlistenOpened?.();
     };
   }, []);
 
@@ -186,6 +221,7 @@ function AudioStep({ devices, onListDevices }: AudioStepProps) {
   async function handleInstall(): Promise<void> {
     setInstallState("installing");
     setLogLines([]);
+    setVerifyNote(null);
     try {
       await invoke("install_blackhole");
     } catch (err) {
@@ -194,6 +230,30 @@ function AudioStep({ devices, onListDevices }: AudioStepProps) {
         `Failed to start installer: ${err instanceof Error ? err.message : String(err)}`,
       ]);
       setInstallState("failed");
+    }
+  }
+
+  async function handleVerify(): Promise<void> {
+    setInstallState("verifying");
+    setVerifyNote(null);
+    try {
+      const installed = await invoke<boolean>("check_blackhole_installed");
+      // Re-detect devices (and mic status) so the rest of the UI reflects the
+      // freshly installed BlackHole; this verification is the only thing that
+      // sets the success state.
+      onListDevices();
+      refreshMicStatus();
+      if (installed) {
+        setInstallState("success");
+      } else {
+        setInstallState("awaiting_verify");
+        setVerifyNote(
+          "BlackHole isn't installed yet — finish the steps in Terminal, then click Verify again.",
+        );
+      }
+    } catch (err) {
+      setInstallState("awaiting_verify");
+      setVerifyNote(`Could not verify the install: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
@@ -259,22 +319,50 @@ function AudioStep({ devices, onListDevices }: AudioStepProps) {
               </li>
             </ol>
 
-            <div className="mt-3 flex items-center gap-2">
+            <div className="mt-3 flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={() => void handleInstall()}
-                disabled={installState === "installing"}
+                disabled={installState === "installing" || installState === "verifying"}
                 className="rounded bg-blue-600 px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50"
               >
-                {installState === "installing" ? "Installing…" : "Install BlackHole"}
+                {installState === "installing" ? "Opening Terminal…" : "Install BlackHole"}
               </button>
+              {(installState === "awaiting_verify" ||
+                installState === "verifying" ||
+                installState === "failed") && (
+                <button
+                  type="button"
+                  onClick={() => void handleVerify()}
+                  disabled={installState === "verifying"}
+                  className="rounded border border-neutral-300 px-3 py-1.5 text-sm font-medium text-neutral-900 disabled:opacity-50 dark:border-neutral-600 dark:text-neutral-100"
+                >
+                  {installState === "verifying" ? "Verifying…" : "Verify"}
+                </button>
+              )}
               {installState === "success" && (
                 <span className="text-sm font-medium text-emerald-600 dark:text-emerald-400">Installed</span>
               )}
-              {installState === "failed" && (
-                <span className="text-sm font-medium text-red-600 dark:text-red-400">Install failed</span>
-              )}
             </div>
+
+            {installState === "awaiting_verify" && !verifyNote && (
+              <p className="mt-2 text-sm text-neutral-600 dark:text-neutral-400">
+                Finish the install in Terminal (it will ask for your password), then click Verify.
+              </p>
+            )}
+            {verifyNote && <p className="mt-2 text-sm text-amber-600 dark:text-amber-400">{verifyNote}</p>}
+            {installState === "failed" && (
+              <div
+                role="alert"
+                className="mt-2 rounded border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200"
+              >
+                <p>Could not open Terminal to run the installer. Install BlackHole manually — open Terminal and run:</p>
+                <code className="mt-1 block rounded bg-neutral-100 px-2 py-1 font-mono text-xs text-neutral-800 dark:bg-neutral-800 dark:text-neutral-100">
+                  brew install --cask blackhole-2ch
+                </code>
+                <p className="mt-1">then click Verify.</p>
+              </div>
+            )}
 
             {logLines.length > 0 && (
               <pre className="mt-3 max-h-32 overflow-y-auto rounded bg-neutral-900 p-2 font-mono text-xs text-neutral-100">

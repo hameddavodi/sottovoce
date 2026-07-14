@@ -80,9 +80,17 @@ class ASREngine:
         mlx-whisper's own ``ModelHolder`` (module-level singleton cache
         keyed by this identifier string) loads and caches the model on the
         first ``transcribe()`` call — nothing is loaded here.
+
+        An already-existing directory (as the pipeline passes, resolved against
+        ``--models-dir``) is used verbatim -- never re-resolved against the
+        default ``models_dir()``, which would silently prefer a stale
+        same-basename copy there. Only a bare repo id gets basename resolution.
         """
-        local_dir = models_dir() / Path(model_repo_or_path).name
-        self._path_or_hf_repo = str(local_dir) if local_dir.is_dir() else model_repo_or_path
+        if Path(model_repo_or_path).is_dir():
+            self._path_or_hf_repo = model_repo_or_path
+        else:
+            local_dir = models_dir() / Path(model_repo_or_path).name
+            self._path_or_hf_repo = str(local_dir) if local_dir.is_dir() else model_repo_or_path
         logger.info("ASR engine configured with path_or_hf_repo=%s", self._path_or_hf_repo)
 
     def warmup(self) -> None:

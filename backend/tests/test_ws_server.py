@@ -7,6 +7,7 @@ SPEC §7 ("fakes over mocks where practical ... in-process WS client").
 
 import asyncio
 import json
+import logging
 from collections.abc import AsyncIterator
 
 import pytest
@@ -109,6 +110,21 @@ async def test_missing_token_rejected_with_401(server: tuple[SubtitleServer, int
         async with connect(_uri(port, token=None)):
             pass
     assert exc_info.value.response.status_code == 401
+
+
+async def test_non_ascii_token_rejected_with_401_and_warning(
+    server: tuple[SubtitleServer, int], caplog: pytest.LogCaptureFixture
+) -> None:
+    _srv, port = server
+    # %C3%A9 percent-decodes to "é"; hmac.compare_digest(str, str) raises
+    # TypeError on a non-ASCII str, so without the bytes-compare fix this would
+    # abort the handshake instead of cleanly 401-ing and logging the audit line.
+    uri = f"ws://127.0.0.1:{port}/?token=%C3%A9"
+    with caplog.at_level(logging.WARNING), pytest.raises(InvalidStatus) as exc_info:
+        async with connect(uri):
+            pass
+    assert exc_info.value.response.status_code == 401
+    assert any("rejected WS handshake" in r.getMessage() for r in caplog.records)
 
 
 # --- (3) command dispatch, in order ------------------------------------------

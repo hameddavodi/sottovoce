@@ -77,9 +77,12 @@ class _EngineFakes:
         self.clear_cache_calls = 0
         self.tokenizers: dict[str, _FakeTokenizer] = {}
         self._generate_script: list[str] = []
+        self.raise_on_load: Exception | None = None
 
     def load(self, path_or_repo: str) -> tuple[_FakeModel, _FakeTokenizer]:
         self.load_calls.append(path_or_repo)
+        if self.raise_on_load is not None:
+            raise self.raise_on_load
         tokenizer = _FakeTokenizer(path_or_repo)
         self.tokenizers[path_or_repo] = tokenizer
         return _FakeModel(path_or_repo), tokenizer
@@ -180,6 +183,22 @@ def test_init_resolves_local_dir_when_it_exists(fakes: _EngineFakes, tmp_path: P
     expected = str(tmp_path / "primary-repo")
     assert fakes.load_calls == [expected]
     assert engine.active_model == expected
+
+
+def test_init_uses_explicit_directory_path_verbatim_over_default_dir_copy(
+    fakes: _EngineFakes, tmp_path: Path
+) -> None:
+    """A fully resolved path (as the pipeline passes, keyed to --models-dir)
+    must be used as given -- never re-resolved against the default models_dir(),
+    which would silently load a stale same-basename copy there."""
+    (tmp_path / "primary-repo").mkdir()  # stale copy under the default models_dir()
+    custom = tmp_path / "custom" / "primary-repo"
+    custom.mkdir(parents=True)
+
+    engine = LLMEngine(str(custom), "org/fallback-repo")
+
+    assert fakes.load_calls == [str(custom)]
+    assert engine.active_model == str(custom)
 
 
 # ---------------------------------------------------------------------------
@@ -504,6 +523,30 @@ def test_after_switch_to_fallback_generation_uses_the_new_model_and_tokenizer(
     call = fakes.generate_calls[-1]
     assert call.model.label == "fallback-repo"
     assert call.tokenizer is fakes.tokenizers["fallback-repo"]
+
+
+def test_switch_to_fallback_load_failure_leaves_primary_model_working(
+    fakes: _EngineFakes,
+) -> None:
+    """ADR-13 regression: the fallback is loaded BEFORE the primary is freed, so
+    a failed load (it runs precisely under RSS pressure) leaves the engine
+    translating on the intact primary instead of bricking every later job."""
+    engine = LLMEngine("primary-repo", "fallback-repo")
+    cache_calls_before = fakes.clear_cache_calls
+    fakes.raise_on_load = RuntimeError("out of memory")
+
+    with pytest.raises(RuntimeError):
+        engine.switch_to_fallback()
+
+    assert engine.active_model == "primary-repo"
+    assert fakes.clear_cache_calls == cache_calls_before  # primary was never freed
+
+    fakes.raise_on_load = None
+    fakes.script_generate("still translated")
+    assert engine.translate_fast("Ciao", _empty_glossary()) == "still translated"
+    call = fakes.generate_calls[-1]
+    assert call.model.label == "primary-repo"
+    assert call.tokenizer is fakes.tokenizers["primary-repo"]
 
 
 # ---------------------------------------------------------------------------

@@ -13,6 +13,12 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
+# Caps applied at parse time so a large glossary can never blow the LLM prompt's
+# latency/token budget (translate_fast re-serializes every entry ~2x/sec during
+# speech). SPEC states no explicit limits, so these are conservative defaults.
+_MAX_ENTRIES = 200
+_MAX_FIELD_LEN = 64
+
 
 @dataclass(frozen=True)
 class GlossaryEntry:
@@ -62,7 +68,15 @@ class Glossary:
         raw_entries = data.get("entries")
         if not isinstance(raw_entries, list):
             return None
+        if len(raw_entries) > _MAX_ENTRIES:
+            logger.warning(
+                "Glossary has %d entries; keeping the first %d and dropping the rest",
+                len(raw_entries),
+                _MAX_ENTRIES,
+            )
+            raw_entries = raw_entries[:_MAX_ENTRIES]
         parsed: list[GlossaryEntry] = []
+        truncated = False
         for item in raw_entries:
             if not isinstance(item, dict):
                 return None
@@ -72,5 +86,13 @@ class Glossary:
                 return None
             if target is not None and not isinstance(target, str):
                 return None
+            if len(source) > _MAX_FIELD_LEN:
+                source = source[:_MAX_FIELD_LEN]
+                truncated = True
+            if target is not None and len(target) > _MAX_FIELD_LEN:
+                target = target[:_MAX_FIELD_LEN]
+                truncated = True
             parsed.append(GlossaryEntry(source=source, target=target))
+        if truncated:
+            logger.warning("Glossary field(s) exceeded %d chars; truncated", _MAX_FIELD_LEN)
         return parsed

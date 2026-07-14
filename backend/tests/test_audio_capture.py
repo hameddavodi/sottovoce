@@ -34,6 +34,8 @@ def main() -> None:
     partial_tail_bytes = int(os.environ.get("FAKE_PARTIAL_TAIL_BYTES", "0"))
     exit_code = int(os.environ.get("FAKE_EXIT_CODE", "0"))
     stderr_text = os.environ.get("FAKE_STDERR_TEXT", "")
+    stderr_spam_bytes = int(os.environ.get("FAKE_STDERR_SPAM_BYTES", "0"))
+    close_stdout = os.environ.get("FAKE_CLOSE_STDOUT") == "1"
     hang_after = os.environ.get("FAKE_HANG_AFTER") == "1"
     ignore_sigterm = os.environ.get("FAKE_IGNORE_SIGTERM") == "1"
 
@@ -41,6 +43,16 @@ def main() -> None:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
     out = sys.stdout.buffer
+    if stderr_spam_bytes:
+        # chatty-device simulation: spam stderr BEFORE any stdout is written, so
+        # a capture that does not drain stderr live deadlocks right here once
+        # the ~64 KB pipe buffer fills, and no frame ever arrives.
+        spam_line = "s" * 1023 + "\\n"
+        written = 0
+        while written < stderr_spam_bytes:
+            sys.stderr.write(spam_line)
+            written += len(spam_line)
+        sys.stderr.flush()
     for frame_i in range(frame_count):
         samples = [float(frame_i) + i * 0.001 for i in range(frame_samples)]
         data = struct.pack(f"<{frame_samples}f", *samples)
@@ -59,6 +71,14 @@ def main() -> None:
     if partial_tail_bytes:
         out.write(b"\\x00" * partial_tail_bytes)
         out.flush()
+
+    if close_stdout:
+        # abnormal-reader-EOF simulation: the reader sees EOF while this
+        # process stays alive (see hang_after below). os.close(1), not
+        # out.close(): Python's std streams carry closefd=False, so closing
+        # the object would never close the fd (no EOF until process exit).
+        out.flush()
+        os.close(1)
 
     if stderr_text:
         sys.stderr.write(stderr_text)
@@ -212,6 +232,31 @@ class TestAudioCaptureErrors:
         assert capture.error is not None
         assert capture.running is False
 
+    def test_chatty_stderr_does_not_stall_capture_and_error_tail_survives(
+        self, fake_ffmpeg: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 256 KB of stderr chatter is written BEFORE any frame: without a live
+        # stderr drain, ffmpeg blocks on the full ~64 KB pipe and no frame ever
+        # arrives (frozen capture). The drained ring buffer must still provide
+        # the stderr tail for the error message on abnormal exit.
+        monkeypatch.setenv("FAKE_STDERR_SPAM_BYTES", "262144")
+        monkeypatch.setenv("FAKE_FRAME_COUNT", "3")
+        monkeypatch.setenv("FAKE_STDERR_TEXT", "device disconnected\n")
+        monkeypatch.setenv("FAKE_EXIT_CODE", "1")
+        capture = AudioCapture(str(fake_ffmpeg), device_index=0)
+        capture.start()
+        try:
+            frames = list(capture.frames())
+        finally:
+            capture.stop()
+
+        assert len(frames) == 3
+        for i, frame in enumerate(frames):
+            np.testing.assert_array_equal(frame, _expected_frame(i))
+        assert capture.error is not None
+        assert "device disconnected" in capture.error
+        assert len(capture.error) <= 500 + 100  # tail cap + "ffmpeg exited..." prefix
+
 
 class TestAudioCaptureLifecycle:
     def test_running_property_transitions(
@@ -273,6 +318,27 @@ class TestAudioCaptureLifecycle:
         assert capture._process.returncode != 0
         assert capture._reader_thread is not None
         assert capture._reader_thread.is_alive() is False
+
+    def test_abnormal_reader_eof_terminates_still_alive_ffmpeg(
+        self, fake_ffmpeg: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The fake closes its stdout after one frame but keeps running (60 s
+        # hang): the reader hits EOF while the process is alive and stop was
+        # never requested. _finalize must terminate/kill it rather than walk
+        # away and leak a live ffmpeg (holding the mic) until daemon exit.
+        monkeypatch.setenv("FAKE_FRAME_COUNT", "1")
+        monkeypatch.setenv("FAKE_CLOSE_STDOUT", "1")
+        monkeypatch.setenv("FAKE_HANG_AFTER", "1")
+        capture = AudioCapture(str(fake_ffmpeg), device_index=0)
+        capture.start()
+
+        frames = list(capture.frames())  # ends via _finalize's end-of-stream sentinel
+
+        assert len(frames) == 1
+        assert capture._process is not None
+        assert capture._process.poll() is not None  # reclaimed, not leaked
+        assert capture.running is False
+        capture.stop()  # still safe afterwards
 
     def test_stop_is_idempotent(self, fake_ffmpeg: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("FAKE_FRAME_COUNT", "1")

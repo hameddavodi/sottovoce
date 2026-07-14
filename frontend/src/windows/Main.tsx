@@ -94,6 +94,11 @@ export default function Main() {
         }
         case "status": {
           setBackendState(event.state);
+          // A session that reaches "running" clears any stale general error —
+          // otherwise generalError, set on an earlier failure, never goes away.
+          if (event.state === "running") {
+            setGeneralError(null);
+          }
           if (event.state === "downloading" || event.state === "loading_models") {
             downloadStartedRef.current = true;
           } else if (downloadStartedRef.current && stateImpliesModelsLoaded(event.state)) {
@@ -180,13 +185,22 @@ export default function Main() {
   }, []);
 
   useEffect(() => {
+    // Cancelled-flag cleanup (mirrors ws.ts's connect/close): dispose the
+    // listener even if the effect unmounts before listen() resolves, instead
+    // of leaking it when the promise settles after cleanup ran.
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
     void listen<SettingsSchema>("settings-changed", (event) => {
       setTheme(event.payload.theme);
     }).then((fn) => {
+      if (cancelled) {
+        fn();
+        return;
+      }
       unlisten = fn;
     });
     return () => {
+      cancelled = true;
       unlisten?.();
     };
   }, []);
@@ -245,9 +259,17 @@ export default function Main() {
       {generalError && (
         <div
           role="alert"
-          className="bg-red-50 px-4 py-2 text-xs font-medium text-red-800 dark:bg-red-950 dark:text-red-200"
+          className="flex items-center justify-between gap-2 bg-red-50 px-4 py-2 text-xs font-medium text-red-800 dark:bg-red-950 dark:text-red-200"
         >
-          {generalError.message}
+          <span>{generalError.message}</span>
+          <button
+            type="button"
+            aria-label="Dismiss error"
+            onClick={() => setGeneralError(null)}
+            className="shrink-0 rounded px-1.5 leading-none text-red-800 hover:bg-red-100 dark:text-red-200 dark:hover:bg-red-900"
+          >
+            ×
+          </button>
         </div>
       )}
 

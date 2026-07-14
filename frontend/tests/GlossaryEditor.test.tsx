@@ -61,12 +61,43 @@ describe("GlossaryEditor — load", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
-  it("invalid JSON shows an error banner and falls back to an empty list", async () => {
+  it("a load failure locks editing: error banner, no empty table, no Save that could overwrite the file (fix 7)", async () => {
     hoisted.loadGlossaryResult = "{not valid json";
     render(<GlossaryEditor onSaved={vi.fn()} />);
 
     await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
+    // The editable table + Save stay hidden so a Save can't overwrite the
+    // on-disk glossary we merely failed to read.
+    expect(screen.queryByText(/no glossary entries yet/i)).toBeNull();
+    expect(screen.queryByRole("button", { name: /save glossary/i })).toBeNull();
+    expect(screen.getByRole("button", { name: /^retry$/i })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /start with an empty glossary/i })).toBeTruthy();
+  });
+
+  it("Retry re-invokes load_glossary and recovers when the file reads cleanly (fix 7)", async () => {
+    hoisted.loadGlossaryResult = "{not valid json";
+    render(<GlossaryEditor onSaved={vi.fn()} />);
+    await waitFor(() => expect(screen.getByRole("button", { name: /^retry$/i })).toBeTruthy());
+
+    hoisted.loadGlossaryResult = JSON.stringify({ entries: [{ source: "ciao", target: "hello" }] });
+    fireEvent.click(screen.getByRole("button", { name: /^retry$/i }));
+
+    await waitFor(() => expect(screen.getByDisplayValue("ciao")).toBeTruthy());
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("'Start with an empty glossary' opens an editable empty list with Save enabled (fix 7)", async () => {
+    hoisted.loadGlossaryResult = "{not valid json";
+    render(<GlossaryEditor onSaved={vi.fn()} />);
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /start with an empty glossary/i })).toBeTruthy(),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /start with an empty glossary/i }));
+
     expect(screen.getByText(/no glossary entries yet/i)).toBeTruthy();
+    const saveButton = screen.getByRole("button", { name: /^save glossary$/i }) as HTMLButtonElement;
+    expect(saveButton.disabled).toBe(false);
   });
 });
 

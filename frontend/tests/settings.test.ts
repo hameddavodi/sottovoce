@@ -69,6 +69,28 @@ describe("settings", () => {
     expect(settings).toEqual(DEFAULT_SETTINGS);
   });
 
+  it("coerces a non-integer or negative deviceIndex to null (the backend rejects those as bad_command)", async () => {
+    const float = new FakeStore();
+    float.data.set("settings", { ...DEFAULT_SETTINGS, sourceKind: "device", deviceIndex: 2.5 });
+    expect((await getSettings({ loadStore: async () => float })).deviceIndex).toBeNull();
+
+    resetSettingsCache();
+    const negative = new FakeStore();
+    negative.data.set("settings", { ...DEFAULT_SETTINGS, sourceKind: "device", deviceIndex: -1 });
+    expect((await getSettings({ loadStore: async () => negative })).deviceIndex).toBeNull();
+
+    resetSettingsCache();
+    const nan = new FakeStore();
+    nan.data.set("settings", { ...DEFAULT_SETTINGS, sourceKind: "device", deviceIndex: Number.NaN });
+    expect((await getSettings({ loadStore: async () => nan })).deviceIndex).toBeNull();
+  });
+
+  it("keeps a valid non-negative integer deviceIndex", async () => {
+    const store = new FakeStore();
+    store.data.set("settings", { ...DEFAULT_SETTINGS, sourceKind: "device", deviceIndex: 3 });
+    expect((await getSettings({ loadStore: async () => store })).deviceIndex).toBe(3);
+  });
+
   it("updateSettings persists via store.set + store.save and emits the full settings object", async () => {
     const store = new FakeStore();
     const emit = vi.fn(async () => {});

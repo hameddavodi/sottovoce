@@ -13,6 +13,9 @@
   "app": {
     "macOSPrivateApi": true,
     "withGlobalTauri": false,
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost ws://127.0.0.1:*; object-src 'none'; base-uri 'self'"
+    },
     "windows": [
       {
         "label": "overlay",

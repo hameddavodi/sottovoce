@@ -329,6 +329,10 @@ class _Job:
     seq: int
     segment: SpeechSegmentEvent | None
     run: Callable[[], None] | None = None
+    # Session epoch the job belongs to (RAW/REFINE only): the worker drops any
+    # job whose epoch is stale, so an undrained leftover from a previous session
+    # can never broadcast old audio text under a colliding fresh seq.
+    epoch: int = 0
 
 
 _QueueItem = tuple[int, int, _Job]
@@ -397,9 +401,18 @@ class Pipeline:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._memory_task: asyncio.Task[None] | None = None
         self._wav_task: asyncio.Task[None] | None = None
+        # Serializes session start (StartCmd + --wav-file auto-start): both pass
+        # the state guard before ~10 s of engine warmup completes, so without
+        # this two concurrent starts would double-construct engines (ADR-7) and
+        # leak a capture. Re-check state after acquiring.
+        self._start_lock = asyncio.Lock()
 
         self._queue: queue.PriorityQueue[_QueueItem] = queue.PriorityQueue()
         self._job_ids = itertools.count()
+        # Bumped on every session start; RAW/REFINE jobs are tagged with it so a
+        # stale job left queued by a previous (e.g. drain-timed-out) session is
+        # dropped by the worker instead of running under a colliding fresh seq.
+        self._session_epoch = 0
         self._jobs_lock = threading.Lock()
         self._invalidated: set[int] = set()
         self._pending_raw_by_seq: dict[int, int] = {}
@@ -425,8 +438,15 @@ class Pipeline:
         self._inference_thread: threading.Thread | None = None
 
         self._prev_final_it_text: str | None = None
-        self._prev_final_t_end: float | None = None
-        self._continuation_state: dict[int, str | None] = {}
+        # Force-cut continuation dedup (see _continuation_anchor): the boundary
+        # (which previous seq a seq continues, by timestamp) is recorded at
+        # enqueue time on the pump thread -- order-independent of the inference
+        # thread's RAW>REFINE reordering -- while the anchor TEXT is resolved
+        # lazily at dedup time from the best-available final Italian per seq
+        # (refined if that seq's REFINE finished, else its latest ASR text).
+        self._continuation_prev_seq: dict[int, int] = {}
+        self._seq_latest_it: dict[int, str] = {}
+        self._pump_prev_segment_end: tuple[int, float] | None = None
         # ADR-16 split raw: last successfully translated English per seq, carried
         # forward into the immediate (post-ASR, pre-translate) broadcast of the
         # next partial for that seq. Written/read on the inference thread only;
@@ -470,11 +490,17 @@ class Pipeline:
             if task is None:
                 continue
             task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
+            try:
                 await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                # An already-failed task re-raises here; log and press on so a
+                # crashed background task can't abort capture/server teardown.
+                logger.exception("background task raised during shutdown")
         capture = self._capture
         if capture is not None:
-            capture.stop()
+            await asyncio.to_thread(capture.stop)
         if self._pump_thread is not None:
             await asyncio.to_thread(self._pump_thread.join, 10.0)
             self._pump_thread = None
@@ -504,25 +530,26 @@ class Pipeline:
             await self._set_state("error")
 
     async def _handle_start(self, cmd: StartCmd) -> None:
-        if self._state == "running":
-            logger.debug("start command ignored: a session is already running")
-            return
-        if not self._manager.all_ready():
-            await self._broadcast(error_event("internal", "models not ready"))
-            return
-        ffmpeg = self._find_ffmpeg()
-        if ffmpeg is None:
-            await self._broadcast(error_event("ffmpeg_missing", "ffmpeg was not found"))
-            return
-        if not await self._ensure_engines_ready():
-            return  # _ensure_engines_ready already broadcast an error event
-        if cmd.kind == "mic":
-            device_index = await asyncio.to_thread(self._resolve_mic_device, ffmpeg)
-        else:
-            assert cmd.index is not None
-            device_index = cmd.index
-        capture = self._capture_factory(ffmpeg, device_index)
-        await self._start_session(capture)
+        async with self._start_lock:
+            if self._state == "running":
+                logger.debug("start command ignored: a session is already running")
+                return
+            if not self._manager.all_ready():
+                await self._broadcast(error_event("internal", "models not ready"))
+                return
+            ffmpeg = self._find_ffmpeg()
+            if ffmpeg is None:
+                await self._broadcast(error_event("ffmpeg_missing", "ffmpeg was not found"))
+                return
+            if not await self._ensure_engines_ready():
+                return  # _ensure_engines_ready already broadcast an error event
+            if cmd.kind == "mic":
+                device_index = await asyncio.to_thread(self._resolve_mic_device, ffmpeg)
+            else:
+                assert cmd.index is not None
+                device_index = cmd.index
+            capture = self._capture_factory(ffmpeg, device_index)
+            await self._start_session(capture)
 
     def _resolve_mic_device(self, ffmpeg: str) -> int:
         for device in self._list_audio_devices(ffmpeg):
@@ -535,7 +562,7 @@ class Pipeline:
             return
         capture = self._capture
         if capture is not None:
-            capture.stop()
+            await asyncio.to_thread(capture.stop)
 
     async def _handle_list_devices(self) -> None:
         ffmpeg = self._find_ffmpeg()
@@ -616,14 +643,32 @@ class Pipeline:
         capture.start()
         if capture.error is not None:
             await self._broadcast(error_event("capture_failed", capture.error))
+            # Leave the state machine idle, not stuck on the loading_models set
+            # by _ensure_engines_ready on a first-ever start (else clients hang
+            # and download_models refuses to run).
+            await self._set_state("idle")
             return
         assert self._vad is not None
         self._vad.reset()
         segmenter = self._segmenter_factory(self._vad)
-        self._continuation_state.clear()
+        # Hard-reset per-session job bookkeeping so a previous session's stuck
+        # accounting (e.g. after a drain timeout left _refine_outstanding > 0)
+        # can never make this session's stop wait the full drain, and no stale
+        # queued job survives to run under this session (checked via epoch).
+        with self._jobs_lock:
+            self._session_epoch += 1
+            self._pending_raw_by_seq.clear()
+            self._invalidated.clear()
+            self._refine_queue_order.clear()
+            self._refine_jobs.clear()
+            self._refine_enqueued_at.clear()
+            self._refine_outstanding = 0
+            self._skip_next_aging_check = False
+            self._continuation_prev_seq.clear()
+        self._seq_latest_it.clear()
+        self._pump_prev_segment_end = None
         self._last_raw_en_by_seq.clear()
         self._prev_final_it_text = None
-        self._prev_final_t_end = None
         self._capture = capture
         self._pump_thread = threading.Thread(
             target=self._frame_pump_loop,
@@ -636,15 +681,19 @@ class Pipeline:
 
     async def _auto_start_wav_file(self) -> None:
         assert self._wav_file is not None
-        if not self._manager.all_ready():
-            message = "--wav-file requires all models to already be downloaded"
-            logger.error(message)
-            await self._broadcast(error_event("model_download_failed", message))
-            return
-        if not await self._ensure_engines_ready():
-            return  # _ensure_engines_ready already broadcast an error event
-        capture = self._file_capture_factory(self._wav_file, self._wav_file_paced)
-        await self._start_session(capture)
+        async with self._start_lock:
+            if self._state == "running":
+                logger.debug("wav-file auto-start ignored: a session is already running")
+                return
+            if not self._manager.all_ready():
+                message = "--wav-file requires all models to already be downloaded"
+                logger.error(message)
+                await self._broadcast(error_event("model_download_failed", message))
+                return
+            if not await self._ensure_engines_ready():
+                return  # _ensure_engines_ready already broadcast an error event
+            capture = self._file_capture_factory(self._wav_file, self._wav_file_paced)
+            await self._start_session(capture)
 
     def _frame_pump_loop(self, capture: CaptureProtocol, segmenter: SegmenterProtocol) -> None:
         frames_consumed = 0
@@ -663,10 +712,28 @@ class Pipeline:
             self._on_capture_ended_threadsafe(capture)
 
     def _route_segment(self, segment: SpeechSegmentEvent) -> None:
+        self._record_continuation_boundary(segment)
         if segment.final:
             self._enqueue_refine(segment)
         else:
             self._enqueue_raw(segment)
+
+    def _record_continuation_boundary(self, segment: SpeechSegmentEvent) -> None:
+        """Pump thread: record, at enqueue time, whether ``segment.seq`` is a
+        force-cut continuation of the previous seq (its start within 2 frame
+        durations of that seq's end -- the segmenter sets them equal on a
+        force-cut). Recorded in routed (timestamp) order, so it is immune to the
+        inference thread's RAW>REFINE reordering that made the old end-of-REFINE
+        detection miss continuations when RAW(N+1) ran before REFINE(N)."""
+        prev = self._pump_prev_segment_end
+        if prev is not None:
+            prev_seq, prev_t_end = prev
+            if segment.seq != prev_seq and abs(segment.t_start - prev_t_end) <= (
+                _FORCE_CUT_CONTINUITY_S
+            ):
+                with self._jobs_lock:
+                    self._continuation_prev_seq[segment.seq] = prev_seq
+        self._pump_prev_segment_end = (segment.seq, segment.t_end)
 
     def _on_capture_ended_threadsafe(self, capture: CaptureProtocol) -> None:
         loop = self._loop
@@ -721,7 +788,7 @@ class Pipeline:
         fut = asyncio.run_coroutine_threadsafe(self._server.broadcast_json(payload), loop)
         fut.add_done_callback(self._log_future_exception)
 
-    def _mark_refine_done_threadsafe(self) -> None:
+    def _mark_refine_done_threadsafe(self, epoch: int) -> None:
         """Decrement ``_refine_outstanding`` via the event loop, not directly.
 
         This must NOT just take ``self._jobs_lock`` and decrement here on the
@@ -736,18 +803,25 @@ class Pipeline:
         loop too (submitted strictly after the broadcast, from this same
         thread) relies on ``call_soon_threadsafe``'s FIFO ordering to
         guarantee the broadcast is always applied first.
+
+        ``epoch`` is the finished job's session epoch: a decrement that lands
+        after a newer session already hard-reset the counter (a drain-timed-out
+        job finally completing mid-next-session) must be skipped, or the fresh
+        counter would go negative and every later stop would drain-timeout.
         """
         loop = self._loop
         if loop is None:
             with self._jobs_lock:
-                self._refine_outstanding -= 1
+                if epoch == self._session_epoch:
+                    self._refine_outstanding -= 1
             return
-        fut = asyncio.run_coroutine_threadsafe(self._mark_refine_done(), loop)
+        fut = asyncio.run_coroutine_threadsafe(self._mark_refine_done(epoch), loop)
         fut.add_done_callback(self._log_future_exception)
 
-    async def _mark_refine_done(self) -> None:
+    async def _mark_refine_done(self, epoch: int) -> None:
         with self._jobs_lock:
-            self._refine_outstanding -= 1
+            if epoch == self._session_epoch:
+                self._refine_outstanding -= 1
 
     @staticmethod
     def _log_future_exception(fut: "concurrent.futures.Future[Any]") -> None:
@@ -762,23 +836,31 @@ class Pipeline:
     async def _memory_guard_loop(self) -> None:
         while True:
             await asyncio.sleep(MEMORY_CHECK_SECONDS)
-            rss = self._rss_mb_fn()
-            level = self._memory_guard.evaluate(rss)
-            await self._broadcast(encode_event(MemoryStatus(rss_mb=rss, level=level.value)))
-            if level is Level.DEGRADED_CONTEXT and not self._context_degrade_applied:
-                self._context_degrade_applied = True
-                logger.warning("RSS %d MB reached the soft threshold; shrinking LLM context", rss)
-                if self._llm is not None:
-                    # Called directly here (event loop thread), not via a CONTROL job:
-                    # safe only because CPython's GIL makes the deque ops inside
-                    # set_context_limit atomic w.r.t. a concurrent refine() read on the
-                    # inference thread (project pins 3.12); a free-threaded build would
-                    # need this routed through a CONTROL job like switch_to_fallback below.
-                    self._llm.set_context_limit(CONTEXT_SEGMENTS_DEGRADED)
-            if level is Level.DEGRADED_MODEL and not self._model_degrade_applied:
-                self._model_degrade_applied = True
-                logger.warning("RSS %d MB reached the hard threshold; switching LLM fallback", rss)
-                self._submit_control_job(self._run_switch_to_fallback)
+            try:
+                await self._memory_guard_iteration()
+            except Exception:
+                # One bad iteration (e.g. a psutil hiccup) must not silently end
+                # RSS monitoring for the rest of the process lifetime.
+                logger.exception("memory guard iteration failed")
+
+    async def _memory_guard_iteration(self) -> None:
+        rss = self._rss_mb_fn()
+        level = self._memory_guard.evaluate(rss)
+        await self._broadcast(encode_event(MemoryStatus(rss_mb=rss, level=level.value)))
+        if level is Level.DEGRADED_CONTEXT and not self._context_degrade_applied:
+            self._context_degrade_applied = True
+            logger.warning("RSS %d MB reached the soft threshold; shrinking LLM context", rss)
+            if self._llm is not None:
+                # Called directly here (event loop thread), not via a CONTROL job:
+                # safe only because CPython's GIL makes the deque ops inside
+                # set_context_limit atomic w.r.t. a concurrent refine() read on the
+                # inference thread (project pins 3.12); a free-threaded build would
+                # need this routed through a CONTROL job like switch_to_fallback below.
+                self._llm.set_context_limit(CONTEXT_SEGMENTS_DEGRADED)
+        if level is Level.DEGRADED_MODEL and not self._model_degrade_applied:
+            self._model_degrade_applied = True
+            logger.warning("RSS %d MB reached the hard threshold; switching LLM fallback", rss)
+            self._submit_control_job(self._run_switch_to_fallback)
 
     def _run_switch_to_fallback(self) -> None:
         if self._llm is None:
@@ -787,6 +869,12 @@ class Pipeline:
             self._llm.switch_to_fallback()
         except Exception:
             logger.exception("switch_to_fallback failed")
+            self._broadcast_threadsafe(
+                error_event(
+                    "internal",
+                    "fallback model load failed; continuing with the primary translation model",
+                )
+            )
 
     # -- inference thread (ADR-7) -----------------------------------------------
 
@@ -795,8 +883,14 @@ class Pipeline:
 
     def _enqueue_raw(self, segment: SpeechSegmentEvent) -> None:
         job_id = self._next_job_id()
-        job = _Job(kind=_JobKind.RAW, job_id=job_id, seq=segment.seq, segment=segment)
         with self._jobs_lock:
+            job = _Job(
+                kind=_JobKind.RAW,
+                job_id=job_id,
+                seq=segment.seq,
+                segment=segment,
+                epoch=self._session_epoch,
+            )
             superseded = self._pending_raw_by_seq.get(segment.seq)
             if superseded is not None:
                 self._invalidated.add(superseded)
@@ -805,8 +899,14 @@ class Pipeline:
 
     def _enqueue_refine(self, segment: SpeechSegmentEvent) -> None:
         job_id = self._next_job_id()
-        job = _Job(kind=_JobKind.REFINE, job_id=job_id, seq=segment.seq, segment=segment)
         with self._jobs_lock:
+            job = _Job(
+                kind=_JobKind.REFINE,
+                job_id=job_id,
+                seq=segment.seq,
+                segment=segment,
+                epoch=self._session_epoch,
+            )
             self._refine_queue_order.append(job_id)
             self._refine_jobs[job_id] = job
             self._refine_enqueued_at[job_id] = self._clock_fn()
@@ -833,12 +933,20 @@ class Pipeline:
         the job's *original* heap entry is left in ``self._queue``; its
         ``job_id`` is added to ``_invalidated`` so that entry is silently
         skipped whenever the worker eventually pops it there.
+
+        An overdue REFINE whose seq still has a pending RAW is NOT aged in: the
+        raw would then broadcast after its seq's terminal refined (SPEC §5).
+        That RAW generally pops next anyway (RAW outranks REFINE), after which
+        the still-overdue REFINE ages in normally.
         """
         if not self._refine_queue_order:
             return None
         oldest_job_id = self._refine_queue_order[0]
         enqueued_at = self._refine_enqueued_at.get(oldest_job_id)
         if enqueued_at is None or self._clock_fn() - enqueued_at < REFINE_MAX_WAIT_SECONDS:
+            return None
+        oldest_job = self._refine_jobs.get(oldest_job_id)
+        if oldest_job is not None and oldest_job.seq in self._pending_raw_by_seq:
             return None
         self._refine_queue_order.popleft()
         self._refine_enqueued_at.pop(oldest_job_id, None)
@@ -892,6 +1000,10 @@ class Pipeline:
         with self._jobs_lock:
             if job_id in self._invalidated:
                 self._invalidated.discard(job_id)
+                return None
+            if job.kind in (_JobKind.RAW, _JobKind.REFINE) and job.epoch != self._session_epoch:
+                # Stale leftover from a previous session (its bookkeeping was
+                # hard-reset at session start): drop without running.
                 return None
             if job.kind is _JobKind.REFINE:
                 self._refine_enqueued_at.pop(job_id, None)
@@ -962,26 +1074,25 @@ class Pipeline:
                 )
             finally:
                 if job.kind is _JobKind.REFINE:
-                    self._mark_refine_done_threadsafe()
+                    self._mark_refine_done_threadsafe(job.epoch)
 
     def _continuation_anchor(self, segment: SpeechSegmentEvent) -> str | None:
-        """Best-effort force-cut continuation anchor for ``segment.seq`` (see module docstring).
+        """Best-effort force-cut continuation anchor for ``segment.seq``.
 
-        Computed once per seq, the first time any job for that seq is processed,
-        from whatever ``_prev_final_it_text``/``_prev_final_t_end`` are known at
-        that moment. Detection is purely timestamp-based (SpeechSegment carries no
-        force-cut flag): a segment starting within 2 frame-durations of the
-        previous *reliable* final's end is treated as its continuation.
+        The boundary (which seq this one continues, if any) was recorded at
+        enqueue time on the pump thread (``_record_continuation_boundary``);
+        the anchor TEXT is resolved lazily here, at dedup time, to the best
+        final Italian known for that previous seq right now -- its refined
+        text if the REFINE already landed, else its latest ASR transcript.
+        Resolving lazily (never caching a miss) keeps dedup working in the
+        common force-cut ordering where RAW(N+1) is processed before REFINE(N)
+        completes (RAW outranks REFINE on the inference queue).
         """
-        if segment.seq not in self._continuation_state:
-            is_continuation = (
-                self._prev_final_t_end is not None
-                and abs(segment.t_start - self._prev_final_t_end) <= _FORCE_CUT_CONTINUITY_S
-            )
-            self._continuation_state[segment.seq] = (
-                self._prev_final_it_text if is_continuation else None
-            )
-        return self._continuation_state[segment.seq]
+        with self._jobs_lock:
+            prev_seq = self._continuation_prev_seq.get(segment.seq)
+        if prev_seq is None:
+            return None
+        return self._seq_latest_it.get(prev_seq)
 
     def _dedup_text(self, segment: SpeechSegmentEvent, text: str) -> str:
         anchor = self._continuation_anchor(segment)
@@ -1017,6 +1128,7 @@ class Pipeline:
         it_text = self._dedup_text(segment, result.text)
         if not it_text:
             return
+        self._seq_latest_it[segment.seq] = it_text
         carried_en = self._last_raw_en_by_seq.get(segment.seq, "")
         self._broadcast_threadsafe(encode_event(self._raw_subtitle(segment, it_text, carried_en)))
         with self._jobs_lock:
@@ -1052,6 +1164,7 @@ class Pipeline:
         it_text = self._dedup_text(segment, result.text)
         if not it_text:
             return
+        self._seq_latest_it[segment.seq] = it_text
         pair = self._drive_refine_with_preemption(it_text)
         if pair is None:
             return  # abandoned mid-generation (SHUTDOWN or fallback-switch CONTROL)
@@ -1067,8 +1180,8 @@ class Pipeline:
         self._broadcast_threadsafe(encode_event(subtitle))
         self._llm.push_context(pair)
         self._last_raw_en_by_seq.pop(segment.seq, None)  # refined is terminal per seq (ADR-16)
+        self._seq_latest_it[segment.seq] = pair.it
         self._prev_final_it_text = pair.it
-        self._prev_final_t_end = segment.t_end
 
     def _drive_refine_with_preemption(self, it_text: str) -> TranslationPair | None:
         """Drive ``LLMEngine.refine_steps`` token-by-token, servicing any pending
@@ -1138,6 +1251,8 @@ class Pipeline:
             if job.job_id in self._invalidated:
                 self._invalidated.discard(job.job_id)
                 return None
+            if job.epoch != self._session_epoch:
+                return None  # stale leftover from a previous session
             if self._pending_raw_by_seq.get(job.seq) == job.job_id:
                 del self._pending_raw_by_seq[job.seq]
             return job

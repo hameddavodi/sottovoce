@@ -223,6 +223,7 @@ class FakeLLMEngine:
         self.refine_gate: threading.Event | None = None
         self.refine_started_event: threading.Event | None = None
         self.refine_abandoned = 0
+        self.raise_on_switch: Exception | None = None
 
     def set_fast(self, it_text: str, en_text: str) -> None:
         self._fast_by_it[it_text] = en_text
@@ -273,6 +274,8 @@ class FakeLLMEngine:
     def switch_to_fallback(self) -> None:
         self.switch_to_fallback_calls += 1
         self.switch_to_fallback_thread_name = threading.current_thread().name
+        if self.raise_on_switch is not None:
+            raise self.raise_on_switch
         self._active = "fallback"
 
     @property
@@ -528,6 +531,32 @@ async def test_wav_file_auto_start_still_lazily_warms_engines(tmp_path: Path) ->
     assert harness.llm.warmup_calls == 1
 
 
+async def test_concurrent_start_commands_construct_engines_once_and_one_capture(
+    tmp_path: Path,
+) -> None:
+    """Two StartCmds racing through the (slow, awaited) engine warmup must not
+    both pass the running-state guard: that would construct/warm the engines
+    twice (ADR-7: one MLX owner, doubled RSS) and start two captures, of which
+    only the last is kept -- the first ffmpeg/pump would leak beyond StopCmd's
+    reach. The start lock serializes them; the loser re-checks state."""
+    harness = make_harness(tmp_path)
+    pipeline = harness.pipeline
+    await pipeline.start()
+
+    await asyncio.gather(
+        pipeline._on_command(StartCmd(kind="device", index=0)),
+        pipeline._on_command(StartCmd(kind="device", index=0)),
+    )
+    await _wait_until(lambda: harness.server.events_of_type("status")[-1]["state"] == "running")
+
+    assert harness.asr.warmup_calls == 1
+    assert harness.llm.warmup_calls == 1
+    assert len(harness.captures) == 1
+    assert harness.captures[0].start_calls == 1
+    states = [s["state"] for s in harness.server.events_of_type("status")]
+    assert states == ["loading_models", "running"]
+
+
 async def test_restart_session_resets_seq_and_force_cut_state_no_warm_repeat(
     tmp_path: Path,
 ) -> None:
@@ -566,7 +595,7 @@ async def test_restart_session_resets_seq_and_force_cut_state_no_warm_repeat(
     assert len(session1_refined) == 1
     assert session1_refined[0]["seq"] == 0
     assert pipeline._prev_final_it_text == "Prima sessione."
-    assert pipeline._prev_final_t_end is not None
+    assert pipeline._seq_latest_it != {}
 
     await pipeline._on_command(StopCmd())
     await _wait_until(lambda: harness.server.events_of_type("status")[-1]["state"] == "stopped")
@@ -589,8 +618,8 @@ async def test_restart_session_resets_seq_and_force_cut_state_no_warm_repeat(
     # a fresh session clears the force-cut continuity anchor entirely, regardless
     # of how close session 1's last timestamp happens to be to session 2's first
     assert pipeline._prev_final_it_text is None
-    assert pipeline._prev_final_t_end is None
-    assert pipeline._continuation_state == {}
+    assert pipeline._seq_latest_it == {}
+    assert pipeline._continuation_prev_seq == {}
 
     assert len(harness.captures) == 2
     capture_2 = harness.captures[1]
@@ -619,7 +648,8 @@ async def test_restart_session_resets_seq_and_force_cut_state_no_warm_repeat(
 
 
 # ---------------------------------------------------------------------------
-# force-cut dedup continuity (white-box: pipeline._run_raw / _run_refine directly)
+# force-cut dedup continuity (white-box: pipeline._route_segment, which records
+# the continuation boundary at enqueue time, driving the real inference thread)
 # ---------------------------------------------------------------------------
 
 
@@ -637,11 +667,13 @@ async def test_force_cut_continuation_dedups_against_previous_final(tmp_path: Pa
     harness.llm.set_refine(
         "ciao a tutti come", TranslationPair(it="Ciao a tutti, come", en="Hi everyone, how")
     )
-    pipeline._run_refine(_Job(kind=_JobKind.REFINE, job_id=1, seq=0, segment=seg0))
-    await asyncio.sleep(0.05)
+    pipeline._route_segment(seg0)
+    await _wait_until(
+        lambda: any(e["tier"] == "refined" for e in harness.server.events_of_type("subtitle"))
+    )
 
     assert pipeline._prev_final_it_text == "Ciao a tutti, come"
-    assert pipeline._prev_final_t_end == pytest.approx(1.000)
+    assert pipeline._seq_latest_it[0] == "Ciao a tutti, come"
 
     # seq 1: starts within 2 frames of seg0's t_end -> continuation of seg0
     continuity_t_start = 1.000 + FRAME_SAMPLES / SAMPLE_RATE  # well within 2*frame_dur
@@ -650,8 +682,8 @@ async def test_force_cut_continuation_dedups_against_previous_final(tmp_path: Pa
         20.0, ASRResult(text="ciao a tutti come stai", avg_logprob=-0.1, no_speech_prob=0.05)
     )
     harness.llm.set_fast("stai", "you doing")
-    pipeline._run_raw(_Job(kind=_JobKind.RAW, job_id=2, seq=1, segment=seg1_raw))
-    await asyncio.sleep(0.05)
+    pipeline._route_segment(seg1_raw)
+    await _wait_until(lambda: len(harness.server.events_of_type("subtitle")) == 3)
 
     raw_events = harness.server.events_of_type("subtitle")
     assert raw_events, "expected a raw subtitle broadcast"
@@ -659,6 +691,51 @@ async def test_force_cut_continuation_dedups_against_previous_final(tmp_path: Pa
     assert raw["tier"] == "raw"
     assert raw["it"] == "stai"  # "ciao a tutti come" overlap stripped by dedup_overlap
     assert raw["en"] == "you doing"
+
+
+async def test_force_cut_dedup_still_applies_when_raw_precedes_refine_completion(
+    tmp_path: Path,
+) -> None:
+    """Force-cut ordering regression: the continuation's first RAW is normally
+    processed BEFORE the previous seq's REFINE completes (RAW outranks REFINE;
+    a refine takes seconds). The anchor must resolve at dedup time to seq 0's
+    best-available text (here its ASR transcript, refine still mid-generation),
+    not be permanently cached as missing."""
+    harness = make_harness(tmp_path)
+    pipeline = harness.pipeline
+    await pipeline.start()
+    await _ensure_engines(harness)
+
+    started, gate = _arm_streaming_refine(harness)
+    harness.asr.set_result_for_marker(
+        10.0, ASRResult(text="ciao a tutti come", avg_logprob=-0.1, no_speech_prob=0.05)
+    )
+    harness.llm.set_refine(
+        "ciao a tutti come", TranslationPair(it="Ciao a tutti, come", en="Hi everyone, how")
+    )
+    harness.asr.set_result_for_marker(
+        20.0, ASRResult(text="ciao a tutti come stai", avg_logprob=-0.1, no_speech_prob=0.05)
+    )
+    harness.llm.set_fast("stai", "you doing")
+
+    # seq 0: force-cut final; its refine suspends at the gate after ASR
+    pipeline._route_segment(_segment(0, 10.0, t_start=0.0, t_end=12.0, final=True))
+    assert started.wait(timeout=2.0), "refine never started"
+
+    # seq 1: the continuation's first RAW (t_start == seq 0's t_end) arrives
+    # while REFINE(0) is mid-generation and preempts it inline
+    pipeline._route_segment(_segment(1, 20.0, t_start=12.0, t_end=12.5, final=False))
+    gate.set()
+
+    await _wait_until(lambda: len(harness.server.events_of_type("subtitle")) == 3)
+    events = harness.server.events_of_type("subtitle")
+    raws = [e for e in events if e["tier"] == "raw"]
+    refined_index = next(i for i, e in enumerate(events) if e["tier"] == "refined")
+    # the preempting RAW really was processed before the refine completed...
+    assert all(events.index(r) < refined_index for r in raws)
+    # ...and its overlap was still deduped against seq 0's ASR transcript
+    assert [r["it"] for r in raws] == ["stai", "stai"]
+    assert raws[-1]["en"] == "you doing"
 
 
 async def test_non_continuation_segment_is_not_deduped(tmp_path: Path) -> None:
@@ -913,6 +990,60 @@ async def test_aging_lets_overdue_refine_jobs_flow_despite_continuous_raw_jobs(
     assert len(harness.llm.refine_call_clock_times) == refine_count
     for clock_at_service in harness.llm.refine_call_clock_times:
         assert clock_at_service <= 2 * REFINE_MAX_WAIT_SECONDS
+
+
+async def test_aging_never_runs_refine_before_its_seqs_still_queued_raw(
+    tmp_path: Path,
+) -> None:
+    """SPEC §5: refined is terminal per seq -- an overdue REFINE(N) must not age
+    in past a still-queued RAW(N), which would broadcast that raw AFTER its
+    seq's terminal refined (and waste the raw inference)."""
+    clock = _FakeClock()
+    harness = make_harness(tmp_path, clock_fn=clock)
+    pipeline = harness.pipeline
+    await pipeline.start()
+    await _ensure_engines(harness)
+
+    gate = threading.Event()
+    started = threading.Event()
+    harness.asr.gate = gate
+    harness.asr.started_event = started
+
+    # decoy stalls the worker so the RAW/REFINE pair below can be enqueued and
+    # made overdue before the worker sees either
+    harness.asr.set_result_for_marker(
+        -1.0, ASRResult(text="decoy", avg_logprob=-0.1, no_speech_prob=0.05)
+    )
+    pipeline._enqueue_raw(_segment(9_999, -1.0, t_start=0.0, t_end=0.1, final=False))
+    assert started.wait(timeout=2.0)
+
+    harness.asr.set_result_for_marker(
+        5.0, ASRResult(text="parziale", avg_logprob=-0.1, no_speech_prob=0.05)
+    )
+    harness.llm.set_fast("parziale", "partial")
+    harness.asr.set_result_for_marker(
+        6.0, ASRResult(text="finale", avg_logprob=-0.1, no_speech_prob=0.05)
+    )
+    harness.llm.set_refine("finale", TranslationPair(it="Finale.", en="Final."))
+    pipeline._enqueue_raw(_segment(0, 5.0, t_start=10.0, t_end=10.5, final=False))
+    pipeline._enqueue_refine(_segment(0, 6.0, t_start=10.0, t_end=11.0, final=True))
+    clock.advance(REFINE_MAX_WAIT_SECONDS + 0.1)  # REFINE(0) is now overdue
+
+    gate.set()
+    # decoy raw x2 + seq-0 raw x2 (ADR-16 split raw) + seq-0 refined
+    await _wait_until(lambda: len(harness.server.events_of_type("subtitle")) == 5)
+
+    events = harness.server.events_of_type("subtitle")
+    seq0_raw_indices = [
+        i for i, e in enumerate(events) if e["tier"] == "raw" and e["seq"] == 0
+    ]
+    seq0_refined_index = next(
+        i for i, e in enumerate(events) if e["tier"] == "refined" and e["seq"] == 0
+    )
+    assert seq0_raw_indices, "expected raw broadcasts for seq 0"
+    assert max(seq0_raw_indices) < seq0_refined_index, (
+        "raw for seq 0 was broadcast after its terminal refined"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1302,6 +1433,26 @@ async def test_start_with_capture_error_emits_capture_failed(tmp_path: Path) -> 
     assert running_statuses == []
 
 
+async def test_first_start_capture_failure_returns_to_idle_not_stuck_loading_models(
+    tmp_path: Path,
+) -> None:
+    """First-ever start (engines not pre-warmed): _ensure_engines_ready has set
+    loading_models before the capture is started, so a synchronous capture
+    failure must transition back to idle -- not leave clients on loading_models
+    forever (which also makes download_models refuse to run)."""
+    harness = make_harness(tmp_path, capture_start_error="boom")
+    pipeline = harness.pipeline
+    await pipeline.start()
+
+    await pipeline._on_command(StartCmd(kind="device", index=0))
+    await _wait_until(lambda: harness.server.events_of_type("error") != [])
+
+    assert harness.server.events_of_type("error")[0]["code"] == "capture_failed"
+    states = [s["state"] for s in harness.server.events_of_type("status")]
+    assert states == ["loading_models", "idle"]
+    assert pipeline._state == "idle"
+
+
 async def test_unexpected_exception_in_command_sets_error_state(tmp_path: Path) -> None:
     def raising_list_devices(ffmpeg: str) -> list[AudioDevice]:
         raise RuntimeError("boom")
@@ -1394,6 +1545,72 @@ async def test_memory_degrade_soft_then_hard_switches_fallback_on_inference_thre
     levels = [e["level"] for e in harness.server.events_of_type("memory")]
     assert "degraded_context" in levels
     assert "degraded_model" in levels
+
+
+async def test_fallback_switch_failure_broadcasts_error_and_primary_keeps_translating(
+    tmp_path: Path,
+) -> None:
+    """ADR-13 regression: a failed fallback load (it runs precisely under RSS
+    pressure) must surface an error event and leave the primary model
+    translating -- not silently kill every later job."""
+    harness = make_harness(tmp_path)
+    pipeline = harness.pipeline
+    await pipeline.start()
+    await _ensure_engines(harness)
+
+    harness.llm.raise_on_switch = RuntimeError("fallback load failed")
+    pipeline._submit_control_job(pipeline._run_switch_to_fallback)
+    await _wait_until(lambda: harness.server.events_of_type("error") != [])
+
+    error = harness.server.events_of_type("error")[0]
+    assert error["code"] == "internal"
+    assert "fallback" in error["message"]
+    assert harness.llm.active_model == "primary"
+
+    # translation still works on the primary model afterwards
+    harness.asr.set_result_for_marker(
+        4.0, ASRResult(text="ancora vivo", avg_logprob=-0.1, no_speech_prob=0.05)
+    )
+    harness.llm.set_fast("ancora vivo", "still alive")
+    pipeline._enqueue_raw(_segment(0, 4.0, t_start=0.0, t_end=0.5, final=False))
+    await _wait_until(
+        lambda: any(e["en"] == "still alive" for e in harness.server.events_of_type("subtitle"))
+    )
+
+
+async def test_memory_guard_loop_survives_a_failing_iteration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pipeline_module, "MEMORY_CHECK_SECONDS", 0.02)
+    calls = {"n": 0}
+
+    def rss_mb_fn() -> int:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("psutil hiccup")
+        return 100
+
+    harness = make_harness(tmp_path, rss_mb_fn=rss_mb_fn)
+    await harness.pipeline.start()
+
+    # the loop must outlive the first (raising) iteration and keep reporting
+    await _wait_until(lambda: harness.server.events_of_type("memory") != [], timeout=3.0)
+    assert calls["n"] >= 2
+
+
+async def test_shutdown_survives_an_already_failed_background_task(tmp_path: Path) -> None:
+    harness = make_harness(tmp_path)
+    pipeline = harness.pipeline
+    await pipeline.start()
+
+    async def boom() -> None:
+        raise RuntimeError("task crashed")
+
+    pipeline._wav_task = asyncio.create_task(boom())
+    await asyncio.sleep(0)  # let it fail before shutdown awaits it
+
+    await pipeline.shutdown()  # must not re-raise the task's failure
+    assert harness.server.stopped is True
 
 
 # ---------------------------------------------------------------------------
@@ -1628,6 +1845,75 @@ async def test_stop_drain_times_out_and_still_broadcasts_stopped(
         assert pipeline._refine_outstanding == 1  # still stuck -- proves the timeout path fired
 
     harness.asr.gate.set()  # release the stuck job so its background thread can exit cleanly
+
+
+async def test_stale_jobs_after_drain_timeout_do_not_leak_into_next_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A drain timeout leaves refine accounting nonzero and jobs undrained; the
+    next session must hard-reset the counters (so its own stop is never stuck
+    waiting the full drain window) and the worker must drop the stale queued
+    job by its session epoch instead of broadcasting old audio text."""
+    monkeypatch.setattr(pipeline_module, "STOP_DRAIN_TIMEOUT_SECONDS", 0.1)
+    harness = make_harness(tmp_path)
+    pipeline = harness.pipeline
+    await pipeline.start()
+    await _ensure_engines(harness)
+
+    await pipeline._on_command(StartCmd(kind="device", index=0))
+    await _wait_until(lambda: harness.server.events_of_type("status")[-1]["state"] == "running")
+
+    # session 1: one refine stuck mid-run on the gate (unreliable, so releasing
+    # it later produces no output), a second refine queued behind it; the stop
+    # drain times out with both still outstanding
+    gate = threading.Event()
+    started = threading.Event()
+    harness.asr.gate = gate
+    harness.asr.started_event = started
+    harness.asr.set_result_for_marker(
+        7.0, ASRResult(text="UNRELIABLE", avg_logprob=-2.0, no_speech_prob=0.9)
+    )
+    harness.asr.set_result_for_marker(
+        8.0, ASRResult(text="stale queued", avg_logprob=-0.1, no_speech_prob=0.05)
+    )
+    pipeline._enqueue_refine(_segment(0, 7.0, t_start=0.0, t_end=1.0, final=True))
+    assert started.wait(timeout=2.0)
+    pipeline._enqueue_refine(_segment(1, 8.0, t_start=2.0, t_end=3.0, final=True))
+
+    await pipeline._on_command(StopCmd())
+    await _wait_until(lambda: harness.server.events_of_type("status")[-1]["state"] == "stopped")
+    with pipeline._jobs_lock:
+        assert pipeline._refine_outstanding == 2  # drain timed out with both leaked
+
+    # session 2 hard-resets the accounting: its stop never inherits the drain wait
+    await pipeline._on_command(StartCmd(kind="device", index=0))
+    await _wait_until(lambda: harness.server.events_of_type("status")[-1]["state"] == "running")
+    with pipeline._jobs_lock:
+        assert pipeline._refine_outstanding == 0
+
+    # release the stuck job; the worker then pops the stale queued refine and
+    # must drop it (stale epoch). A fresh session-2 raw acts as a fence: once
+    # its output lands, the worker has already worked past the stale job.
+    gate.set()
+    harness.asr.set_result_for_marker(
+        9.0, ASRResult(text="fresco", avg_logprob=-0.1, no_speech_prob=0.05)
+    )
+    harness.llm.set_fast("fresco", "fresh")
+    pipeline._enqueue_raw(_segment(5, 9.0, t_start=0.0, t_end=0.5, final=False))
+    await _wait_until(
+        lambda: any(e["en"] == "fresh" for e in harness.server.events_of_type("subtitle"))
+    )
+    await asyncio.sleep(0.05)  # would give a (wrong) stale broadcast time to land
+
+    assert not any("stale" in e["it"] for e in harness.server.events_of_type("subtitle"))
+    # the stale queued job was dropped without ever transcribing its audio
+    assert not any(a.size and float(a[0]) == 8.0 for a, _ in harness.asr.calls)
+    with pipeline._jobs_lock:
+        # the stuck job's late completion did not unbalance the fresh counter
+        assert pipeline._refine_outstanding == 0
+
+    await pipeline._on_command(StopCmd())
+    await _wait_until(lambda: harness.server.events_of_type("status")[-1]["state"] == "stopped")
 
 
 # ---------------------------------------------------------------------------

@@ -1,7 +1,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -11,7 +11,7 @@ use tauri_plugin_shell::ShellExt;
 
 use crate::permissions;
 use crate::sidecar;
-use crate::state::{AppState, BackendInfo, RestartFlag};
+use crate::state::{AppState, BackendInfo};
 
 /// System Settings deep-link to the microphone privacy pane -- Apple's
 /// documented `x-apple.systempreferences` URL scheme for this pane (see
@@ -65,16 +65,31 @@ pub fn save_glossary(app: AppHandle, json: String) -> Result<(), String> {
         .ok_or_else(|| "glossary path has no parent directory".to_string())?;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
 
-    // Atomic write: write to a temp file in the same directory, then rename.
-    let tmp_path = dir.join(".glossary.json.tmp");
-    {
-        let mut tmp_file = fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
-        tmp_file
-            .write_all(json.as_bytes())
-            .map_err(|e| e.to_string())?;
-        tmp_file.sync_all().map_err(|e| e.to_string())?;
+    // Atomic write: write to a *unique* temp file in the same directory, then
+    // rename over the target. Both windows can call this concurrently, so a
+    // fixed temp name would let two writers interleave truncate/write/rename and
+    // corrupt glossary.json -- the pid + monotonic counter makes each call's
+    // temp file its own. Same-directory rename keeps the swap atomic.
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let tmp_path = dir.join(format!(
+        ".glossary.json.{}.{}.tmp",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut tmp_file = fs::File::create(&tmp_path)?;
+        tmp_file.write_all(json.as_bytes())?;
+        tmp_file.sync_all()
+    })();
+    if let Err(err) = write_result {
+        // A per-call unique temp name would otherwise litter on failure.
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.to_string());
     }
-    fs::rename(&tmp_path, &path).map_err(|e| e.to_string())?;
+    if let Err(err) = fs::rename(&tmp_path, &path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.to_string());
+    }
     Ok(())
 }
 
@@ -132,16 +147,22 @@ pub fn install_blackhole(app: AppHandle) -> Result<(), String> {
     );
 
     tauri::async_runtime::spawn(async move {
-        // Keep the child alive for the life of this task; dropping it
-        // early must not tear down the still-running brew process.
+        // Keep the child alive for the life of this task; dropping it early must
+        // not tear down the still-running osascript process.
         let _child = child;
-        let mut success = false;
+        // `success` here means ONLY "osascript opened Terminal and issued the
+        // brew command" -- osascript exits ~1 s after handing the `do script`
+        // to Terminal, while brew keeps running (and prompting for the admin
+        // password) inside Terminal. We must NOT claim the install itself
+        // succeeded: the old `blackhole-install-done` fired here while brew was
+        // still running/failed/cancelled. The UI confirms the actual install
+        // separately via `check_blackhole_installed` after the user is done.
+        let mut terminal_opened = false;
 
-        // Stdout/Stderr/Terminated all arrive on this one ordered
-        // channel, so emitting output lines as they're received and only
-        // emitting "done" once `Terminated` arrives guarantees every
-        // output line lands before the done event, with no separate
-        // reader threads to race against a wait()-based completion check.
+        // Stdout/Stderr/Terminated all arrive on this one ordered channel, so
+        // streaming output lines as they arrive and emitting the terminal event
+        // only once `Terminated` lands keeps every line ahead of it, with no
+        // separate reader threads to race against a wait()-based check.
         while let Some(event) = rx.recv().await {
             match event {
                 CommandEvent::Stdout(bytes) | CommandEvent::Stderr(bytes) => {
@@ -149,31 +170,47 @@ pub fn install_blackhole(app: AppHandle) -> Result<(), String> {
                     let _ = app.emit("blackhole-install-output", line);
                 }
                 CommandEvent::Error(err) => {
-                    let _ = app.emit("blackhole-install-output", format!("brew error: {err}"));
+                    let _ = app.emit("blackhole-install-output", format!("osascript error: {err}"));
                 }
                 CommandEvent::Terminated(payload) => {
-                    success = payload.code == Some(0);
+                    terminal_opened = payload.code == Some(0);
                     break;
                 }
                 _ => {}
             }
         }
 
-        let _ = app.emit("blackhole-install-done", success);
+        let _ = app.emit(
+            "blackhole-terminal-opened",
+            serde_json::json!({ "success": terminal_opened }),
+        );
     });
 
     Ok(())
 }
 
+/// Whether the BlackHole 2ch audio driver is installed, via
+/// `brew list --cask blackhole-2ch` (exit 0 => installed). Polled by the
+/// Onboarding audio step after the user runs the Terminal install, since
+/// `install_blackhole` only confirms Terminal was opened, not that the driver
+/// actually landed. Returns `false` if Homebrew itself is absent.
+#[tauri::command]
+pub fn check_blackhole_installed() -> bool {
+    std::process::Command::new("/opt/homebrew/bin/brew")
+        .args(["list", "--cask", "blackhole-2ch"])
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
 #[tauri::command]
 pub fn restart_backend(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    // Signal the sidecar event loop that the imminent `Terminated` event
-    // is expected (see `sidecar::decide_termination_action`) *before*
-    // killing the child, so it never races the automatic backoff-restart
-    // path into spawning a second, untracked backend.
-    if let Some(flag) = app.try_state::<RestartFlag>() {
-        flag.0.store(true, Ordering::SeqCst);
-    }
+    // Bump the generation *before* killing the current child so that child's
+    // own `Terminated` event is recognized as superseded (see
+    // `sidecar::decide_termination_action`) and never races the automatic
+    // backoff-restart path into spawning a second, untracked backend. This also
+    // supersedes any backoff timer already armed for an earlier crash.
+    state.generation.fetch_add(1, Ordering::SeqCst);
     if let Some(child) = state.child.lock().unwrap().take() {
         let _ = child.kill();
     }

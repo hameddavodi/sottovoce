@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from sottovoce.glossary import Glossary, GlossaryEntry
+from sottovoce.glossary import _MAX_ENTRIES, _MAX_FIELD_LEN, Glossary, GlossaryEntry
 
 
 def _write(path: Path, payload: object) -> None:
@@ -94,6 +94,34 @@ def test_entry_with_non_string_target_is_rejected(
     glossary = Glossary(path)
     assert glossary.entries() == []
     assert len(caplog.records) == 1
+
+
+def test_glossary_caps_entry_count_with_one_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "glossary.json"
+    over = _MAX_ENTRIES + 50
+    _write(path, {"entries": [{"source": f"s{i}", "target": f"t{i}"} for i in range(over)]})
+    caplog.set_level(logging.WARNING)
+    glossary = Glossary(path)
+    assert len(glossary.entries()) == _MAX_ENTRIES
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+
+
+def test_glossary_truncates_overlong_fields_with_one_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "glossary.json"
+    long = _MAX_FIELD_LEN + 20
+    _write(path, {"entries": [{"source": "s" * long, "target": "t" * long}]})
+    caplog.set_level(logging.WARNING)
+    glossary = Glossary(path)
+    entry = glossary.entries()[0]
+    assert entry.source == "s" * _MAX_FIELD_LEN
+    assert entry.target == "t" * _MAX_FIELD_LEN
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
 
 
 def test_entries_returns_a_copy(tmp_path: Path) -> None:

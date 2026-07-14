@@ -1,4 +1,4 @@
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -13,10 +13,17 @@ pub struct BackendInfo {
     pub token: String,
 }
 
-/// Managed app state (SPEC §6, exact shape).
+/// Managed app state (SPEC §6 shape: `backend` + `child`), plus a monotonic
+/// `generation` counter added for the restart-race fix. Every spawn attempt and
+/// every manual `restart_backend` bumps `generation`; a spawned child remembers
+/// the value it was born with and compares against the live counter to tell
+/// whether it is still the current backend or has been superseded -- replacing
+/// the old single-bool restart flag that could not distinguish rapid or
+/// racing restarts (see `sidecar::decide_termination_action`).
 pub struct AppState {
     pub backend: Mutex<Option<BackendInfo>>,
     pub child: Mutex<Option<CommandChild>>,
+    pub generation: AtomicU64,
 }
 
 impl AppState {
@@ -24,6 +31,7 @@ impl AppState {
         Self {
             backend: Mutex::new(None),
             child: Mutex::new(None),
+            generation: AtomicU64::new(0),
         }
     }
 }
@@ -38,14 +46,3 @@ impl Default for AppState {
 /// consulted by `sidecar.rs` so a `RunEvent::ExitRequested` in-flight
 /// shutdown does not race with the restart-backoff loop.
 pub struct ShutdownFlag(pub AtomicBool);
-
-/// Separate managed flag set by `commands::restart_backend` before it kills
-/// the current child, and consumed by the sidecar event loop's
-/// `CommandEvent::Terminated` handler so a user-initiated restart doesn't
-/// *also* trigger the automatic backoff-restart path -- see
-/// `sidecar::decide_termination_action`. Without this, a manual restart
-/// races the supervisor loop: both `restart_backend`'s explicit
-/// `spawn_sidecar` call and the `Terminated` handler's `schedule_restart`
-/// would spawn a new child, orphaning one of them (a full second MLX
-/// daemon + mic capture, never killed).
-pub struct RestartFlag(pub AtomicBool);

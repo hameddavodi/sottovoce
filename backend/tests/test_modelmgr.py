@@ -1,7 +1,9 @@
 """Tests for modelmgr/registry.py and modelmgr/manager.py (SPEC §4, §8) — no network."""
 
+import hashlib
 import time
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -30,11 +32,22 @@ def test_registry_vad_is_direct_url_others_are_hf_repos() -> None:
     for spec in MODELS:
         if spec.name == "vad":
             assert spec.repo is None
+            assert spec.revision is None
             assert spec.url is not None
+            assert spec.sha256 is not None
             assert spec.approx_bytes == 2_327_524
         else:
             assert spec.repo is not None
+            assert spec.revision is not None  # pinned commit SHA, never main
             assert spec.url is None
+            assert spec.sha256 is None
+
+
+def test_registry_vad_url_is_commit_pinned_not_master() -> None:
+    spec = next(s for s in MODELS if s.name == "vad")
+    assert spec.url is not None
+    assert "/master/" not in spec.url  # a moving ref would brick fresh installs
+    assert spec.sha256 is not None and len(spec.sha256) == 64  # hex SHA-256
 
 
 def test_is_spec_complete_false_when_nothing_on_disk(tmp_path: Path) -> None:
@@ -109,6 +122,24 @@ def _vad_spec_bytes() -> int:
     return next(s.approx_bytes for s in MODELS if s.name == "vad")
 
 
+def _fake_vad_bytes() -> bytes:
+    return b"v" * _vad_spec_bytes()
+
+
+def _patch_vad_sha256(monkeypatch: pytest.MonkeyPatch, content: bytes) -> None:
+    """Point the registry's vad ``sha256`` at the fake content's digest.
+
+    The download-time SHA-256 gate rejects any bytes that don't match the
+    registry hash, so tests that serve fabricated vad bytes must pin the
+    expected hash to those bytes.
+    """
+    digest = hashlib.sha256(content).hexdigest()
+    patched = tuple(
+        replace(spec, sha256=digest) if spec.name == "vad" else spec for spec in MODELS
+    )
+    monkeypatch.setattr(manager_module, "MODELS", patched)
+
+
 # ---------------------------------------------------------------------------
 # status() / marker semantics
 # ---------------------------------------------------------------------------
@@ -149,13 +180,14 @@ def clean_hf_offline_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     manager_module.os.environ.pop("HF_HUB_OFFLINE", None)
 
 
-def test_ensure_all_success_sets_markers_progress_and_offline_env(
+def test_ensure_all_success_sets_markers_and_progress_without_offline_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clean_hf_offline_env: None
 ) -> None:
     monkeypatch.setattr(manager_module, "snapshot_download", _fake_snapshot_download_success)
+    _patch_vad_sha256(monkeypatch, _fake_vad_bytes())
 
     def fake_urlopen(url: str, timeout: float = 30) -> _FakeResponse:
-        return _FakeResponse(b"v" * _vad_spec_bytes())
+        return _FakeResponse(_fake_vad_bytes())
 
     monkeypatch.setattr(manager_module, "urlopen", fake_urlopen)
 
@@ -169,7 +201,9 @@ def test_ensure_all_success_sets_markers_progress_and_offline_env(
 
     assert mgr.all_ready()
     assert mgr.status() == {"asr": True, "llm": True, "llm_fallback": True, "vad": True}
-    assert manager_module.os.environ["HF_HUB_OFFLINE"] == "1"
+    # This module must NOT set HF_HUB_OFFLINE (bound at hub-import time; the
+    # one-time decision lives in cli.main). Setting it here would be a no-op.
+    assert "HF_HUB_OFFLINE" not in manager_module.os.environ
 
     # progress is non-decreasing and reaches the model's total for every model
     by_model: dict[str, list[tuple[int, int]]] = {}
@@ -194,7 +228,9 @@ def test_ensure_all_hf_progress_reflects_growing_bytes_on_disk(
     tiny_spec = ModelSpec(
         name="asr",
         repo="org/tiny-repo",
+        revision="0" * 40,
         url=None,
+        sha256=None,
         local_dirname="tiny-model",
         approx_bytes=300,
         license="MIT",
@@ -249,9 +285,10 @@ def test_ensure_all_skips_already_complete_models(
         raise AssertionError("snapshot_download should not be called for already-complete models")
 
     monkeypatch.setattr(manager_module, "snapshot_download", failing_snapshot_download)
+    _patch_vad_sha256(monkeypatch, _fake_vad_bytes())
 
     def fake_urlopen(url: str, timeout: float = 30) -> _FakeResponse:
-        return _FakeResponse(b"v" * _vad_spec_bytes())
+        return _FakeResponse(_fake_vad_bytes())
 
     monkeypatch.setattr(manager_module, "urlopen", fake_urlopen)
 
@@ -300,6 +337,57 @@ def test_ensure_all_vad_size_mismatch_rejected(
     assert not (tmp_path / "silero_vad.onnx").exists()
     assert not (tmp_path / "silero_vad.onnx.tmp").exists()
     assert "HF_HUB_OFFLINE" not in manager_module.os.environ
+
+
+def test_ensure_all_vad_sha256_mismatch_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clean_hf_offline_env: None
+) -> None:
+    # Correct byte count but wrong bytes: passes the cheap size pre-check, then
+    # fails the SHA-256 integrity gate (the reason size alone is insufficient).
+    monkeypatch.setattr(manager_module, "snapshot_download", _fake_snapshot_download_success)
+
+    def fake_urlopen_right_size_wrong_bytes(url: str, timeout: float = 30) -> _FakeResponse:
+        return _FakeResponse(b"v" * _vad_spec_bytes())
+
+    monkeypatch.setattr(manager_module, "urlopen", fake_urlopen_right_size_wrong_bytes)
+
+    mgr = ModelManager(tmp_path)
+    with pytest.raises(ModelDownloadError) as excinfo:
+        mgr.ensure_all(lambda *_: None)
+
+    assert excinfo.value.name == "vad"
+    assert "sha256" in str(excinfo.value)
+    assert not (tmp_path / "silero_vad.onnx").exists()
+    assert not (tmp_path / "silero_vad.onnx.tmp").exists()
+
+
+def test_ensure_all_passes_pinned_revision_to_snapshot_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clean_hf_offline_env: None
+) -> None:
+    """Each HF repo must be fetched at its registry-pinned commit, never main."""
+    captured: dict[str, str | None] = {}
+
+    def fake_snapshot_download(
+        *, repo_id: str, revision: str | None, local_dir: Path, **_: Any
+    ) -> str:
+        captured[repo_id] = revision
+        return _fake_snapshot_download_success(repo_id=repo_id, local_dir=local_dir)
+
+    monkeypatch.setattr(manager_module, "snapshot_download", fake_snapshot_download)
+    _patch_vad_sha256(monkeypatch, _fake_vad_bytes())
+
+    def fake_urlopen(url: str, timeout: float = 30) -> _FakeResponse:
+        return _FakeResponse(_fake_vad_bytes())
+
+    monkeypatch.setattr(manager_module, "urlopen", fake_urlopen)
+
+    mgr = ModelManager(tmp_path)
+    mgr.ensure_all(lambda *_: None)
+
+    for spec in MODELS:
+        if spec.repo is not None:
+            assert captured[spec.repo] == spec.revision
+            assert captured[spec.repo] is not None  # pinned, not main
 
 
 # ---------------------------------------------------------------------------
@@ -376,9 +464,10 @@ def test_ensure_all_creates_weights_alias_for_every_hf_model(
         return str(local_dir)
 
     monkeypatch.setattr(manager_module, "snapshot_download", fake_snapshot_download)
+    _patch_vad_sha256(monkeypatch, _fake_vad_bytes())
 
     def fake_urlopen(url: str, timeout: float = 30) -> _FakeResponse:
-        return _FakeResponse(b"v" * _vad_spec_bytes())
+        return _FakeResponse(_fake_vad_bytes())
 
     monkeypatch.setattr(manager_module, "urlopen", fake_urlopen)
 

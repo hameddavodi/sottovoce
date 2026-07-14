@@ -102,6 +102,23 @@ def test_init_falls_back_to_repo_id_when_local_dir_absent(
     assert captured.kwargs["path_or_hf_repo"] == "mlx-community/whisper-large-v3-turbo-8bit"
 
 
+def test_init_uses_explicit_directory_path_verbatim_over_default_dir_copy(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fully resolved path (as the pipeline passes, keyed to --models-dir)
+    must be used as given -- never re-resolved against the default models_dir(),
+    which would silently load a stale same-basename copy there."""
+    (models_dir() / "whisper-large-v3-turbo-8bit").mkdir(parents=True)  # stale default copy
+    custom = fake_home / "custom-models" / "whisper-large-v3-turbo-8bit"
+    custom.mkdir(parents=True)
+
+    engine = ASREngine(str(custom))
+    captured = _install_fake_transcribe(monkeypatch, _canned_result())
+    engine.transcribe(np.zeros(10, dtype=np.float32))
+
+    assert captured.kwargs["path_or_hf_repo"] == str(custom)
+
+
 # ---------------------------------------------------------------------------
 # transcribe(): exact kwargs per SPEC §4
 # ---------------------------------------------------------------------------

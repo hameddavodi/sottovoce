@@ -118,10 +118,18 @@ def _clear_cache() -> None:
 
 
 def _resolve_model_path(repo_or_path: str) -> str:
-    """Local model dir (``models_dir()/<repo basename>``) if downloaded, else the repo id."""
-    basename = repo_or_path.rsplit("/", 1)[-1]
-    local_dir = models_dir() / basename
-    return str(local_dir) if local_dir.exists() else repo_or_path
+    """Resolve a model identifier to a local dir or repo id (SPEC §4 model path resolution).
+
+    An already-existing directory path (as the pipeline passes, resolved against
+    ``--models-dir``) is used verbatim -- never re-resolved against the default
+    ``models_dir()``, which would silently prefer a stale same-basename copy
+    there. Only a bare repo id gets ``models_dir()/<basename>`` when present,
+    else the id itself (dev convenience; offline is enforced via HF_HUB_OFFLINE).
+    """
+    if Path(repo_or_path).is_dir():
+        return repo_or_path
+    local_dir = models_dir() / Path(repo_or_path).name
+    return str(local_dir) if local_dir.is_dir() else repo_or_path
 
 
 def _token_count(tokenizer: Any, text: str) -> int:
@@ -244,11 +252,19 @@ class LLMEngine:
         self._context = deque(kept, maxlen=limit)
 
     def switch_to_fallback(self) -> None:
-        """ADR-13 hard degrade: free the current model and load the fallback in its place."""
+        """ADR-13 hard degrade: free the current model and load the fallback in its place.
+
+        The fallback is loaded into locals *first*, then the primary is freed and
+        rebound: a failed load (this runs precisely under RSS pressure) must leave
+        the primary model intact and translating, not brick the engine. The
+        transient two-model peak is accepted.
+        """
+        model, tokenizer = _load(self._fallback_id)
         del self._model
         del self._tokenizer
         _clear_cache()
-        self._model, self._tokenizer = _load(self._fallback_id)
+        self._model = model
+        self._tokenizer = tokenizer
         self._active_id = self._fallback_id
 
     @property

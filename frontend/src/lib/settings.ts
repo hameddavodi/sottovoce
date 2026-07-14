@@ -61,6 +61,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
+/**
+ * Coerces a persisted device index to a non-negative integer or `null`. The
+ * backend addresses devices by a non-negative integer index and rejects
+ * anything else as `bad_command`, so floats, negatives, NaN and non-numbers
+ * (including a missing/unset choice) all normalize to `null` (= no device).
+ */
+function normalizeDeviceIndex(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) return null;
+  return value;
+}
+
 /** Merges `raw` (untrusted, possibly partial/corrupt on-disk data) onto defaults, clamping/validating every field. */
 function normalizeSettings(raw: unknown): Settings {
   if (!isRecord(raw)) return { ...DEFAULT_SETTINGS };
@@ -75,10 +86,7 @@ function normalizeSettings(raw: unknown): Settings {
       sourceKind === "mic" || sourceKind === "device"
         ? sourceKind
         : DEFAULT_SETTINGS.sourceKind,
-    deviceIndex:
-      typeof deviceIndex === "number" || deviceIndex === null
-        ? deviceIndex
-        : DEFAULT_SETTINGS.deviceIndex,
+    deviceIndex: normalizeDeviceIndex(deviceIndex),
   };
 }
 

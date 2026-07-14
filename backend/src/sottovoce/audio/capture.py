@@ -12,6 +12,7 @@ import logging
 import queue
 import subprocess
 import threading
+from collections import deque
 from collections.abc import Iterator
 
 import numpy as np
@@ -27,6 +28,7 @@ _READ_CHUNK_BYTES = 4096
 _BYTES_PER_SAMPLE = 4  # float32
 _FRAME_BYTES = FRAME_SAMPLES * _BYTES_PER_SAMPLE
 _STDERR_TAIL_MAX_CHARS = 500
+_STDERR_RING_MAX_LINES = 200  # ring buffer of most-recent stderr lines (drained live)
 
 _Frame = NDArray[np.float32]
 
@@ -39,6 +41,8 @@ class AudioCapture:
         self._device_index = device_index
         self._process: subprocess.Popen[bytes] | None = None
         self._reader_thread: threading.Thread | None = None
+        self._stderr_thread: threading.Thread | None = None
+        self._stderr_lines: deque[str] = deque(maxlen=_STDERR_RING_MAX_LINES)
         self._frame_queue: queue.Queue[_Frame | None] = queue.Queue(maxsize=_QUEUE_MAXSIZE)
         self._running = False
         self._stop_requested = threading.Event()
@@ -71,6 +75,7 @@ class AudioCapture:
         self.error = None
         self._stop_requested.clear()
         self._dropped_logged = False
+        self._stderr_lines.clear()
         try:
             self._process = subprocess.Popen(
                 command,
@@ -88,6 +93,13 @@ class AudioCapture:
             target=self._read_loop, name="AudioCapture-reader", daemon=True
         )
         self._reader_thread.start()
+        # Drain stderr continuously: a chatty avfoundation device can otherwise
+        # fill the ~64 KB pipe buffer mid-session, blocking ffmpeg's stderr write
+        # and stalling stdout (frozen capture). The ring buffer bounds memory.
+        self._stderr_thread = threading.Thread(
+            target=self._drain_stderr, name="AudioCapture-stderr", daemon=True
+        )
+        self._stderr_thread.start()
 
     def frames(self) -> Iterator[_Frame]:
         """Blocking generator of fixed-size frames; ends on stop() or EOF."""
@@ -113,6 +125,8 @@ class AudioCapture:
                     logger.error("ffmpeg process did not exit after SIGKILL")
         if self._reader_thread is not None:
             self._reader_thread.join(timeout=_STOP_TIMEOUT_SECONDS)
+        if self._stderr_thread is not None:
+            self._stderr_thread.join(timeout=_STOP_TIMEOUT_SECONDS)
         self._running = False
 
     @property
@@ -141,6 +155,22 @@ class AudioCapture:
         finally:
             self._finalize()
 
+    def _drain_stderr(self) -> None:
+        """Continuously read ffmpeg's stderr into a bounded ring buffer.
+
+        Runs on its own daemon thread for the process lifetime, ending at EOF
+        (ffmpeg exit). Reading line-by-line keeps the pipe drained so ffmpeg
+        never blocks on a stderr write (which would stall stdout).
+        """
+        process = self._process
+        if process is None or process.stderr is None:
+            return
+        try:
+            for raw_line in process.stderr:
+                self._stderr_lines.append(raw_line.decode("utf-8", errors="replace"))
+        except (OSError, ValueError):
+            pass
+
     def _finalize(self) -> None:
         process = self._process
         if process is not None:
@@ -151,23 +181,34 @@ class AudioCapture:
                 returncode: int | None = process.wait(timeout=_STOP_TIMEOUT_SECONDS)
             except subprocess.TimeoutExpired:
                 returncode = None
+                if not self._stop_requested.is_set():
+                    # Reader hit EOF/exception while ffmpeg is still alive and
+                    # stop was NOT requested: reclaim the mic/CPU instead of
+                    # walking away and leaking a live ffmpeg until daemon exit.
+                    self._terminate_process(process)
+            if self._stderr_thread is not None:
+                self._stderr_thread.join(timeout=_STOP_TIMEOUT_SECONDS)
             if not self._stop_requested.is_set() and returncode not in (0, None):
-                stderr_tail = self._read_stderr_tail(process)
+                stderr_tail = self._stderr_tail()
                 self.error = f"ffmpeg exited with code {returncode}: {stderr_tail}"
                 logger.error("audio capture failed: %s", self.error)
         self._running = False
         self._put(None)
 
     @staticmethod
-    def _read_stderr_tail(process: "subprocess.Popen[bytes]") -> str:
-        if process.stderr is None:
-            return ""
+    def _terminate_process(process: "subprocess.Popen[bytes]") -> None:
+        process.terminate()
         try:
-            raw = process.stderr.read()
-        except OSError:
-            return ""
-        text = raw.decode("utf-8", errors="replace") if raw else ""
-        return text[-_STDERR_TAIL_MAX_CHARS:]
+            process.wait(timeout=_STOP_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            try:
+                process.wait(timeout=_STOP_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                logger.error("ffmpeg process did not exit after SIGKILL")
+
+    def _stderr_tail(self) -> str:
+        return "".join(self._stderr_lines)[-_STDERR_TAIL_MAX_CHARS:]
 
     def _put(self, item: _Frame | None) -> None:
         """Enqueue a frame (or the None end-of-stream sentinel), dropping the oldest on full."""

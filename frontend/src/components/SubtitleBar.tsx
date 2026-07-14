@@ -1,36 +1,19 @@
 import { useMemo } from "react";
-import type { Subtitle } from "../lib/types";
+import type { MergedSubtitle } from "../lib/subtitles";
 
 export interface SubtitleBarProps {
-  subtitles: Subtitle[];
+  subtitles: MergedSubtitle[];
   dual: boolean;
   fontSize: number;
 }
 
-interface SeqEntry {
-  seq: number;
-  latestRaw: Subtitle | null;
-  refined: Subtitle | null;
-}
-
 /**
- * Reduces the raw event stream down to the last two `seq` slots, each
- * holding both the latest raw text (kept around so the crossfade has
- * something to fade *from*) and the refined text once it arrives.
+ * Narrows the merged list (already one slot per `seq`, each holding the latest
+ * raw text kept around so the crossfade has something to fade *from* and the
+ * refined text once it arrives) to the last two seqs, ordered ascending.
  */
-function selectDisplayLines(subtitles: Subtitle[]): SeqEntry[] {
-  const bySeq = new Map<number, SeqEntry>();
-  for (const sub of subtitles) {
-    const entry = bySeq.get(sub.seq) ?? { seq: sub.seq, latestRaw: null, refined: null };
-    if (sub.tier === "refined") {
-      entry.refined = sub;
-    } else {
-      entry.latestRaw = sub;
-    }
-    bySeq.set(sub.seq, entry);
-  }
-  const seqs = [...bySeq.keys()].sort((a, b) => a - b);
-  return seqs.slice(-2).map((seq) => bySeq.get(seq) ?? { seq, latestRaw: null, refined: null });
+function selectDisplayLines(subtitles: MergedSubtitle[]): MergedSubtitle[] {
+  return [...subtitles].sort((a, b) => a.seq - b.seq).slice(-2);
 }
 
 interface CrossfadeBlockProps {
@@ -77,7 +60,7 @@ function CrossfadeBlock({
   );
 }
 
-interface SubtitleLineProps extends SeqEntry {
+interface SubtitleLineProps extends MergedSubtitle {
   dual: boolean;
   fontSize: number;
 }

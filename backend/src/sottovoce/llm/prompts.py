@@ -7,8 +7,12 @@ bare translation line; REFINE wants strict JSON and nothing else. Prompts are
 kept compact — the fixed instruction text targets a ≤120-token system prompt
 for FAST and a ≤250-token system prompt for REFINE (rough English estimate of
 ~4 chars/token); glossary and context lines added on top scale with the
-caller's own data and are the caller's responsibility to keep bounded (ADR-13
-already shrinks context on memory pressure).
+caller's own data (the number of context pairs is the caller's windowing
+choice — ADR-13 already shrinks context on memory pressure). Each interpolated
+field is flattened and length-capped by ``_sanitize`` before it enters the
+SYSTEM message: context pairs originate from transcribed room audio and prior
+LLM output, so an unescaped newline could otherwise spoof a ``Glossary:``-style
+instruction line.
 """
 
 from sottovoce.glossary import GlossaryEntry
@@ -31,6 +35,20 @@ _REFINE_SYSTEM_BASE = (
     '"en": "..."}. No code fences, no extra keys, no commentary - JSON only.'
 )
 
+# Max chars kept per interpolated field (glossary term or context line side).
+_MAX_FIELD_CHARS = 200
+
+
+def _sanitize(text: str) -> str:
+    """Flatten a caller-supplied field for safe interpolation into the system prompt.
+
+    Collapses every whitespace run (newlines and tabs included) to a single
+    space and strips the ends, then length-caps — so one field can neither
+    inject a new prompt line (spoofing a ``Glossary:``/``context``-style
+    instruction) nor blow the token budget.
+    """
+    return " ".join(text.split())[:_MAX_FIELD_CHARS]
+
 
 def _glossary_lines(glossary_terms: list[GlossaryEntry]) -> list[str]:
     """Render each glossary entry as a one-line instruction.
@@ -41,9 +59,9 @@ def _glossary_lines(glossary_terms: list[GlossaryEntry]) -> list[str]:
     lines = []
     for entry in glossary_terms:
         if entry.target is None:
-            lines.append(f"keep verbatim: {entry.source}")
+            lines.append(f"keep verbatim: {_sanitize(entry.source)}")
         else:
-            lines.append(f"translate {entry.source} as {entry.target}")
+            lines.append(f"translate {_sanitize(entry.source)} as {_sanitize(entry.target)}")
     return lines
 
 
@@ -57,7 +75,10 @@ def _glossary_block(glossary_terms: list[GlossaryEntry]) -> str:
 def _context_block(context: list[TranslationPair]) -> str:
     if not context:
         return ""
-    numbered = [f"{i}. IT: {pair.it} | EN: {pair.en}" for i, pair in enumerate(context, start=1)]
+    numbered = [
+        f"{i}. IT: {_sanitize(pair.it)} | EN: {_sanitize(pair.en)}"
+        for i, pair in enumerate(context, start=1)
+    ]
     return "Conversation context, oldest first:\n" + "\n".join(numbered)
 
 

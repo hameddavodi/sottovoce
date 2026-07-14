@@ -1,57 +1,13 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Core capability for the overlay and main windows: window/event/tray baseline, sidecar + brew shell execution, dialog save, glossary fs scope, and settings store.",
+  "description": "Core capability for the overlay and main windows: window/event/tray baseline, dialog save, glossary fs scope, and settings store. No shell:* permission is granted: the sidecar daemon, osascript, and brew are all spawned from Rust (app.shell()/std::process), which is NOT gated by capabilities, and the frontend never imports @tauri-apps/plugin-shell -- so granting the webviews shell execution only widened the XSS-to-RCE surface without enabling anything.",
   "windows": [
     "overlay",
     "main"
   ],
   "permissions": [
     "core:default",
-    {
-      "identifier": "shell:allow-execute",
-      "allow": [
-        {
-          "name": "binaries/sottovoce-daemon",
-          "sidecar": true,
-          "args": true
-        },
-        {
-          "name": "/opt/homebrew/bin/brew",
-          "args": [
-            "install",
-            "--cask",
-            "blackhole-2ch"
-          ]
-        },
-        {
-          "name": "/usr/bin/osascript",
-          "args": true
-        }
-      ]
-    },
-    {
-      "identifier": "shell:allow-spawn",
-      "allow": [
-        {
-          "name": "binaries/sottovoce-daemon",
-          "sidecar": true,
-          "args": true
-        },
-        {
-          "name": "/opt/homebrew/bin/brew",
-          "args": [
-            "install",
-            "--cask",
-            "blackhole-2ch"
-          ]
-        },
-        {
-          "name": "/usr/bin/osascript",
-          "args": true
-        }
-      ]
-    },
     "dialog:default",
     "fs:default",
     {

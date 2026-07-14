@@ -102,7 +102,12 @@ class SubtitleServer:
     ) -> Response | None:
         query = urllib.parse.urlsplit(request.path).query
         supplied = urllib.parse.parse_qs(query).get("token", [None])[0]
-        if supplied is None or not hmac.compare_digest(supplied, self._token):
+        # Compare UTF-8 bytes: hmac.compare_digest rejects non-ASCII str inputs
+        # with a TypeError, so a percent-encoded non-ASCII token (e.g. %C3%A9 ->
+        # "é") must not reach the str form or it would abort instead of 401ing.
+        if supplied is None or not hmac.compare_digest(
+            supplied.encode("utf-8"), self._token.encode("utf-8")
+        ):
             logger.warning("rejected WS handshake: bad or missing token")
             return connection.respond(http.HTTPStatus.UNAUTHORIZED, "invalid token\n")
         return None

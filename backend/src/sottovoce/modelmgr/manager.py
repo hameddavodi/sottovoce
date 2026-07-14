@@ -8,13 +8,18 @@ directory's on-disk size from a background thread — ``snapshot_download``'s
 byte counts, so it cannot serve the ``ProgressCb`` contract (bytes_done,
 bytes_total).
 
-The VAD asset has no HF repo — it is streamed from a fixed URL to a ``.tmp``
-file, size-verified against the registry's exact byte count, then atomically
-renamed into place. HF models get a ``.complete`` marker written inside their
-target directory after a verified download; the VAD asset's completeness is
-the exact-size check alone (a single file has nowhere to nest a marker), so
-no marker is written for it. Once every model is complete, ``HF_HUB_OFFLINE``
-is set so the daemon never touches the network again.
+The VAD asset has no HF repo — it is streamed from a commit-pinned URL to a
+``.tmp`` file, gated on a hardcoded SHA-256 (the exact byte count is only a
+cheap pre-check — upstream can change the bytes without changing the size),
+then atomically renamed into place. HF models are pulled at a pinned commit
+``revision`` and get a ``.complete`` marker written inside their target
+directory after a verified download; the VAD asset's completeness is the
+exact-size check alone (a single file has nowhere to nest a marker), so no
+marker is written for it. This module does not toggle ``HF_HUB_OFFLINE`` —
+the flag is bound at hub-import time, so the one-time offline decision is made
+in ``cli.main`` before the hub is imported; here, model loads go through the
+local paths from ``local_path`` and downloads only ever fetch the pinned
+revisions.
 
 Completeness itself (marker-file vs. exact-size logic) lives in
 ``registry.is_spec_complete`` — a pure-stdlib function importable without
@@ -24,6 +29,7 @@ whether to import the hub at all. This module delegates to it rather than
 duplicating the logic.
 """
 
+import hashlib
 import logging
 import os
 import threading
@@ -67,6 +73,15 @@ def _dir_size_bytes(directory: Path) -> int:
             except OSError:
                 continue
     return total
+
+
+def _sha256_file(path: Path) -> str:
+    """Return the hex SHA-256 of ``path``, read in chunks to bound memory."""
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(_CHUNK_SIZE), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _normalize_asr_weights(target_dir: Path) -> None:
@@ -150,8 +165,6 @@ class ModelManager:
                 marker = self._marker_path(spec)
                 marker.parent.mkdir(parents=True, exist_ok=True)
                 marker.write_text("", encoding="utf-8")
-        if self.all_ready():
-            os.environ["HF_HUB_OFFLINE"] = "1"
 
     def local_path(self, name: str) -> Path:
         """Return the on-disk path for a model by registry name."""
@@ -183,7 +196,7 @@ class ModelManager:
         poller = threading.Thread(target=_poll_progress, args=poll_args, daemon=True)
         poller.start()
         try:
-            snapshot_download(repo_id=repo, local_dir=target_dir)
+            snapshot_download(repo_id=repo, revision=spec.revision, local_dir=target_dir)
         except Exception as exc:
             raise ModelDownloadError(spec.name, str(exc)) from exc
         finally:
@@ -195,6 +208,7 @@ class ModelManager:
 
     def _download_url(self, spec: ModelSpec, progress: ProgressCb) -> None:
         assert spec.url is not None
+        assert spec.sha256 is not None
         url = spec.url
         target = self._models_dir / spec.local_dirname
         tmp_path = target.with_name(target.name + ".tmp")
@@ -212,11 +226,20 @@ class ModelManager:
             tmp_path.unlink(missing_ok=True)
             raise ModelDownloadError(spec.name, str(exc)) from exc
 
+        # Cheap size pre-check, then the SHA-256 gate (size alone is not
+        # integrity — the pinned URL can only serve the expected bytes).
         actual_size = tmp_path.stat().st_size
         if actual_size != spec.approx_bytes:
             tmp_path.unlink(missing_ok=True)
             raise ModelDownloadError(
                 spec.name,
                 f"size mismatch: expected {spec.approx_bytes} bytes, got {actual_size}",
+            )
+        actual_sha256 = _sha256_file(tmp_path)
+        if actual_sha256 != spec.sha256:
+            tmp_path.unlink(missing_ok=True)
+            raise ModelDownloadError(
+                spec.name,
+                f"sha256 mismatch: expected {spec.sha256}, got {actual_sha256}",
             )
         tmp_path.replace(target)

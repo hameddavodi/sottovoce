@@ -55,6 +55,9 @@ export function GlossaryEditor({ onSaved }: GlossaryEditorProps) {
   const [saved, setSaved] = useState(false);
   const [saveErrorMessage, setSaveErrorMessage] = useState<string | null>(null);
 
+  // Retry re-runs the load by bumping this counter (the effect keys off it).
+  const [reloadCount, setReloadCount] = useState(0);
+
   useEffect(() => {
     let cancelled = false;
     void (async () => {
@@ -65,15 +68,30 @@ export function GlossaryEditor({ onSaved }: GlossaryEditorProps) {
         setLoadState("ready");
       } catch (err) {
         if (cancelled) return;
+        // Do NOT fall back to an editable empty list: a Save from that state
+        // would overwrite the real on-disk glossary we merely failed to read.
+        // Keep the table hidden until the user retries or explicitly opts into
+        // starting over empty.
         setLoadErrorMessage(err instanceof Error ? err.message : String(err));
-        setEntries([]);
         setLoadState("error");
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [reloadCount]);
+
+  function handleRetry(): void {
+    setLoadState("loading");
+    setLoadErrorMessage(null);
+    setReloadCount((count) => count + 1);
+  }
+
+  function handleStartEmpty(): void {
+    setEntries([]);
+    setLoadErrorMessage(null);
+    setLoadState("ready");
+  }
 
   function markDirty(next: GlossaryEntry[]): void {
     setEntries(next);
@@ -131,15 +149,34 @@ export function GlossaryEditor({ onSaved }: GlossaryEditorProps) {
         <p className="text-sm text-neutral-500 dark:text-neutral-400">Loading glossary…</p>
       )}
       {loadState === "error" && (
-        <p
+        <div
           role="alert"
-          className="rounded border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200"
+          className="flex flex-col gap-3 rounded border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200"
         >
-          Could not load the saved glossary ({loadErrorMessage}). Starting from an empty glossary.
-        </p>
+          <p>
+            Could not load the saved glossary ({loadErrorMessage}). Editing now would overwrite the file
+            on disk when you save, so it stays locked until you retry or choose to start over.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={handleRetry}
+              className="rounded border border-red-300 bg-white px-3 py-1.5 text-sm font-medium text-red-800 dark:border-red-700 dark:bg-red-950 dark:text-red-200"
+            >
+              Retry
+            </button>
+            <button
+              type="button"
+              onClick={handleStartEmpty}
+              className="rounded border border-red-300 bg-white px-3 py-1.5 text-sm font-medium text-red-800 dark:border-red-700 dark:bg-red-950 dark:text-red-200"
+            >
+              Start with an empty glossary
+            </button>
+          </div>
+        </div>
       )}
 
-      {loadState !== "loading" && (
+      {loadState === "ready" && (
         <>
           <table className="w-full text-left text-sm">
             <thead>

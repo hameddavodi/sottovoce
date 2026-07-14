@@ -296,6 +296,40 @@ describe("Main", () => {
     await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("ffmpeg not found"));
   });
 
+  it("clears the general error banner once a later status reaches running (fix 8)", async () => {
+    render(<Main />);
+    await waitFor(() => expect(FakeSocket.instances.length).toBe(1));
+    const socket = FakeSocket.instances[0];
+    await waitFor(() => expect(socket.readyState).toBe(1));
+
+    await act(async () => {
+      sendServerEvent(socket, { type: "error", code: "ffmpeg_missing", message: "ffmpeg not found" });
+    });
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("ffmpeg not found"));
+
+    await act(async () => {
+      sendServerEvent(socket, { type: "status", state: "running" });
+    });
+    await waitFor(() => expect(screen.queryByText("ffmpeg not found")).toBeNull());
+  });
+
+  it("dismisses the general error banner via the × control (fix 8)", async () => {
+    render(<Main />);
+    await waitFor(() => expect(FakeSocket.instances.length).toBe(1));
+    const socket = FakeSocket.instances[0];
+    await waitFor(() => expect(socket.readyState).toBe(1));
+
+    await act(async () => {
+      sendServerEvent(socket, { type: "error", code: "ffmpeg_missing", message: "ffmpeg not found" });
+    });
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("ffmpeg not found"));
+
+    await act(async () => {
+      screen.getByRole("button", { name: /dismiss error/i }).click();
+    });
+    await waitFor(() => expect(screen.queryByText("ffmpeg not found")).toBeNull());
+  });
+
   describe("theme resolution written to document.documentElement.dataset.theme", () => {
     it("an explicit light override wins even when the system prefers dark", async () => {
       hoisted.settingsOverride = { ...defaultSettingsOverride(), theme: "light" };

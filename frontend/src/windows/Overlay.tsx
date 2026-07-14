@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { SubtitleBar } from "../components/SubtitleBar";
 import { DEFAULT_SETTINGS, getSettings, type Settings } from "../lib/settings";
-import { mergeSubtitle } from "../lib/subtitles";
+import { mergeSubtitle, type MergedSubtitle } from "../lib/subtitles";
 import { createTranscriptRecorder, type TranscriptRecorder } from "../lib/transcript";
 import type {
   BackendState,
@@ -70,7 +70,7 @@ function StatusStrip({ connState, running, memoryLevel, error }: StatusStripProp
  * shell and the main window.
  */
 export default function Overlay() {
-  const [subtitles, setSubtitles] = useState<Subtitle[]>([]);
+  const [subtitles, setSubtitles] = useState<MergedSubtitle[]>([]);
   const [connState, setConnState] = useState<ConnState>("connecting");
   const [backendState, setBackendState] = useState<BackendState>("idle");
   const [memoryLevel, setMemoryLevel] = useState<MemoryLevel>("ok");
@@ -109,7 +109,16 @@ export default function Overlay() {
           const previous = prevBackendStateRef.current;
           prevBackendStateRef.current = event.state;
           setBackendState(event.state);
-          if (event.state === "running" && previous === "stopped") {
+          // A fresh session begins on ANY transition into "running" — not just
+          // from "stopped". The backend restarts `seq` at 0 each session, and a
+          // `hello` after a daemon restart/reconnect overwrites the previous
+          // state with "idle", so a stopped-only guard would let the new
+          // session's seqs collide with the retained old ones: mergeSubtitle
+          // drops the new raw lines (old refined at the same seq wins) and the
+          // exported transcript interleaves two sessions. Clear the subtitle
+          // list, the session error, and the transcript on every such entry.
+          if (event.state === "running" && previous !== "running") {
+            setSubtitles([]);
             setSessionError(null);
             void getTranscript().reset();
           }
@@ -139,12 +148,13 @@ export default function Overlay() {
           // Owned by the main window (WP10 onboarding); nothing to do here.
           break;
         case "error":
-          // Keep the console.warn for debugging via log level even though
-          // the UI now also surfaces in-session errors directly.
+          // Capture every backend error regardless of state: session-START
+          // failures (capture_failed, ffmpeg_missing, models-not-ready
+          // internal, bad_command) arrive while still idle/loading, and
+          // dropping them unless running made tray Start look like a no-op.
+          // The error is cleared once a session reaches "running" (status case).
           console.warn("BackendSocket: server error event", event.code, event.message);
-          if (isRunningRef.current) {
-            setSessionError({ code: event.code, message: event.message });
-          }
+          setSessionError({ code: event.code, message: event.message });
           break;
         case "pong":
           break;
@@ -181,6 +191,11 @@ export default function Overlay() {
   // Settings changed from the main window: refresh local dual/fontSize and
   // re-apply click-through only when it actually changed.
   useEffect(() => {
+    // Cancelled-flag cleanup (mirrors ws.ts's connect/close): if the effect is
+    // torn down before listen() resolves, dispose the handle the moment it
+    // arrives instead of leaking the listener (a `unlisten?.()`-only cleanup
+    // misses the still-pending promise).
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
     void listen<Settings>("settings-changed", (event) => {
       const next = event.payload;
@@ -192,15 +207,21 @@ export default function Overlay() {
         void invoke("set_click_through", { enabled: next.clickThrough });
       }
     }).then((fn) => {
+      if (cancelled) {
+        fn();
+        return;
+      }
       unlisten = fn;
     });
     return () => {
+      cancelled = true;
       unlisten?.();
     };
   }, []);
 
   // Tray "Start/Stop Subtitles" toggle.
   useEffect(() => {
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
     void listen("tray-toggle-run", () => {
       const socket = socketRef.current;
@@ -209,16 +230,31 @@ export default function Overlay() {
         socket.send({ type: "stop" });
         return;
       }
-      const settings = settingsRef.current;
-      const source =
-        settings.sourceKind === "device"
-          ? ({ kind: "device", index: settings.deviceIndex ?? 0 } as const)
-          : ({ kind: "mic" } as const);
-      socket.send({ type: "start", source });
+      const { sourceKind, deviceIndex } = settingsRef.current;
+      if (sourceKind === "mic") {
+        socket.send({ type: "start", source: { kind: "mic" } });
+        return;
+      }
+      // Device mode with no chosen device: sending `index: 0` would silently
+      // capture an arbitrary device, so surface a visible error instead (the
+      // backend would otherwise reject a bad index as bad_command).
+      if (deviceIndex === null) {
+        setSessionError({
+          code: "bad_command",
+          message: "No capture device selected — choose one in Settings.",
+        });
+        return;
+      }
+      socket.send({ type: "start", source: { kind: "device", index: deviceIndex } });
     }).then((fn) => {
+      if (cancelled) {
+        fn();
+        return;
+      }
       unlisten = fn;
     });
     return () => {
+      cancelled = true;
       unlisten?.();
     };
   }, []);
@@ -230,7 +266,7 @@ export default function Overlay() {
         connState={connState}
         running={backendState === "running"}
         memoryLevel={memoryLevel}
-        error={backendState === "running" ? sessionError : null}
+        error={sessionError}
       />
     </div>
   );

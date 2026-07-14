@@ -5,12 +5,14 @@ import type { DownloadProgressInfo } from "../src/components/Onboarding";
 
 // Onboarding is props-driven for the models/devices state machine, but talks
 // directly to Tauri for the BlackHole installer flow (install_blackhole +
-// blackhole-install-output/blackhole-install-done) — mock that IPC surface
-// at the module level, same pattern as tests/Overlay.test.tsx.
+// check_blackhole_installed + blackhole-install-output/blackhole-terminal-opened)
+// — mock that IPC surface at the module level, same pattern as
+// tests/Overlay.test.tsx.
 const hoisted = vi.hoisted(() => ({
   listenHandlers: new Map<string, (event: { payload: unknown }) => void>(),
   invokeCalls: [] as { cmd: string; args?: Record<string, unknown> }[],
   installBlackholeImpl: async () => {},
+  checkBlackholeInstalledImpl: async () => false as boolean,
   microphoneStatusImpl: async () => "not_determined" as string,
   openMicSettingsImpl: async () => {},
 }));
@@ -20,6 +22,9 @@ vi.mock("@tauri-apps/api/core", () => ({
     hoisted.invokeCalls.push({ cmd, args });
     if (cmd === "install_blackhole") {
       return hoisted.installBlackholeImpl();
+    }
+    if (cmd === "check_blackhole_installed") {
+      return hoisted.checkBlackholeInstalledImpl();
     }
     if (cmd === "microphone_status") {
       return hoisted.microphoneStatusImpl();
@@ -59,6 +64,7 @@ beforeEach(() => {
   hoisted.listenHandlers.clear();
   hoisted.invokeCalls.length = 0;
   hoisted.installBlackholeImpl = async () => {};
+  hoisted.checkBlackholeInstalledImpl = async () => false;
   hoisted.microphoneStatusImpl = async () => "not_determined";
   hoisted.openMicSettingsImpl = async () => {};
 });
@@ -139,11 +145,11 @@ describe("Onboarding — audio / BlackHole step", () => {
     expect(onListDevices).toHaveBeenCalledTimes(1);
   });
 
-  it("streams blackhole-install-output lines into the log box and shows a success badge on blackhole-install-done(true)", async () => {
+  it("streams output, awaits Verify after Terminal opens, and shows Installed only after check_blackhole_installed passes", async () => {
     render(<Onboarding {...makeProps()} />);
 
     await waitFor(() => expect(hoisted.listenHandlers.has("blackhole-install-output")).toBe(true));
-    await waitFor(() => expect(hoisted.listenHandlers.has("blackhole-install-done")).toBe(true));
+    await waitFor(() => expect(hoisted.listenHandlers.has("blackhole-terminal-opened")).toBe(true));
 
     await act(async () => {
       screen.getByRole("button", { name: /^install blackhole$/i }).click();
@@ -152,20 +158,31 @@ describe("Onboarding — audio / BlackHole step", () => {
 
     act(() => {
       hoisted.listenHandlers.get("blackhole-install-output")?.({ payload: "==> Downloading blackhole-2ch" });
-      hoisted.listenHandlers.get("blackhole-install-output")?.({ payload: "==> Installing Cask blackhole-2ch" });
     });
     expect(screen.getByText(/downloading blackhole-2ch/i)).toBeTruthy();
-    expect(screen.getByText(/installing cask blackhole-2ch/i)).toBeTruthy();
 
+    // Terminal opened is NOT "installed": the user must finish in Terminal and
+    // click Verify. No Installed badge yet.
     act(() => {
-      hoisted.listenHandlers.get("blackhole-install-done")?.({ payload: true });
+      hoisted.listenHandlers.get("blackhole-terminal-opened")?.({ payload: { success: true } });
     });
-    expect(screen.getByText(/^installed$/i)).toBeTruthy();
+    expect(screen.getByText(/finish the install in terminal/i)).toBeTruthy();
+    expect(screen.queryByText(/^installed$/i)).toBeNull();
+
+    // Verify is the only path to success: it runs check_blackhole_installed.
+    hoisted.checkBlackholeInstalledImpl = async () => true;
+    await act(async () => {
+      screen.getByRole("button", { name: /^verify$/i }).click();
+    });
+    await waitFor(() =>
+      expect(hoisted.invokeCalls.some((c) => c.cmd === "check_blackhole_installed")).toBe(true),
+    );
+    await waitFor(() => expect(screen.getByText(/^installed$/i)).toBeTruthy());
   });
 
-  it("shows a failed badge on blackhole-install-done(false)", async () => {
+  it("shows manual instructions with the brew command when Terminal could not be opened (success=false)", async () => {
     render(<Onboarding {...makeProps()} />);
-    await waitFor(() => expect(hoisted.listenHandlers.has("blackhole-install-done")).toBe(true));
+    await waitFor(() => expect(hoisted.listenHandlers.has("blackhole-terminal-opened")).toBe(true));
 
     await act(async () => {
       screen.getByRole("button", { name: /^install blackhole$/i }).click();
@@ -173,9 +190,33 @@ describe("Onboarding — audio / BlackHole step", () => {
     await waitFor(() => expect(hoisted.invokeCalls.some((c) => c.cmd === "install_blackhole")).toBe(true));
 
     act(() => {
-      hoisted.listenHandlers.get("blackhole-install-done")?.({ payload: false });
+      hoisted.listenHandlers.get("blackhole-terminal-opened")?.({ payload: { success: false } });
     });
-    expect(screen.getByText(/install failed/i)).toBeTruthy();
+    expect(screen.getByText(/could not open terminal/i)).toBeTruthy();
+    expect(screen.getAllByText(/brew install --cask blackhole-2ch/i).length).toBeGreaterThanOrEqual(1);
+    // Verify is still offered so the user can confirm after a manual install.
+    expect(screen.getByRole("button", { name: /^verify$/i })).toBeTruthy();
+  });
+
+  it("Verify with BlackHole still not installed shows a try-again note and no Installed badge", async () => {
+    render(<Onboarding {...makeProps()} />);
+    await waitFor(() => expect(hoisted.listenHandlers.has("blackhole-terminal-opened")).toBe(true));
+
+    await act(async () => {
+      screen.getByRole("button", { name: /^install blackhole$/i }).click();
+    });
+    await waitFor(() => expect(hoisted.invokeCalls.some((c) => c.cmd === "install_blackhole")).toBe(true));
+
+    act(() => {
+      hoisted.listenHandlers.get("blackhole-terminal-opened")?.({ payload: { success: true } });
+    });
+
+    hoisted.checkBlackholeInstalledImpl = async () => false;
+    await act(async () => {
+      screen.getByRole("button", { name: /^verify$/i }).click();
+    });
+    await waitFor(() => expect(screen.getByText(/isn't installed yet/i)).toBeTruthy());
+    expect(screen.queryByText(/^installed$/i)).toBeNull();
   });
 });
 
