@@ -80,7 +80,7 @@ describe("SubtitleBar", () => {
     const { container } = render(<SubtitleBar subtitles={subtitles} dual={false} fontSize={24} />);
     expect(screen.queryByText("ciao mondo")).toBeNull();
     // No empty pill/slot for this seq at all -- the outer pill has zero children.
-    const pill = container.querySelector("[data-tauri-drag-region]");
+    const pill = container.querySelector('[data-testid="subtitle-pill"]');
     expect(pill).not.toBeNull();
     expect(pill?.children.length).toBe(0);
   });
@@ -99,7 +99,7 @@ describe("SubtitleBar", () => {
     const { container, rerender } = render(
       <SubtitleBar subtitles={list} dual={false} fontSize={24} />,
     );
-    expect(container.querySelector("[data-tauri-drag-region]")?.children.length).toBe(0);
+    expect(container.querySelector('[data-testid="subtitle-pill"]')?.children.length).toBe(0);
 
     list = mergeSubtitle(list, makeSubtitle({ seq: 1, tier: "raw", it: "ciao mondo", en: "hello world" }));
     rerender(<SubtitleBar subtitles={list} dual={false} fontSize={24} />);
@@ -165,14 +165,14 @@ describe("SubtitleBar", () => {
   it("applies fontSize as an inline pixel style on the container", () => {
     const subtitles = merged(makeSubtitle({ seq: 1 }));
     const { container } = render(<SubtitleBar subtitles={subtitles} dual={false} fontSize={32} />);
-    const pill = container.querySelector("[data-tauri-drag-region]");
+    const pill = container.querySelector('[data-testid="subtitle-pill"]');
     expect(pill).not.toBeNull();
     expect((pill as HTMLElement).style.fontSize).toBe("32px");
   });
 
-  it("renders a placeholder and a drag region when there are no subtitles yet", () => {
+  it("renders a placeholder inside the pill when there are no subtitles yet", () => {
     const { container } = render(<SubtitleBar subtitles={[]} dual={false} fontSize={24} />);
-    expect(container.querySelector("[data-tauri-drag-region]")).not.toBeNull();
+    expect(container.querySelector('[data-testid="subtitle-pill"]')).not.toBeNull();
     expect(screen.getByText("Waiting for speech…")).toBeTruthy();
   });
 });

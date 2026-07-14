@@ -1,6 +1,6 @@
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { resetSettingsCache } from "../src/lib/settings";
 
 // Overlay owns its own BackendSocket/settings store with no test-facing
@@ -32,6 +32,8 @@ const hoisted = vi.hoisted(() => {
     listenHandlers: new Map<string, (event: { payload: unknown }) => void>(),
     invokeCalls: [] as { cmd: string; args?: Record<string, unknown> }[],
     settingsOverride,
+    startDragging: vi.fn(),
+    startResizeDragging: vi.fn(),
   };
 });
 
@@ -53,6 +55,13 @@ vi.mock("@tauri-apps/api/event", () => ({
     };
   },
   emit: async () => {},
+}));
+
+vi.mock("@tauri-apps/api/window", () => ({
+  getCurrentWindow: () => ({
+    startDragging: hoisted.startDragging,
+    startResizeDragging: hoisted.startResizeDragging,
+  }),
 }));
 
 vi.mock("@tauri-apps/plugin-store", () => ({
@@ -122,16 +131,31 @@ beforeEach(() => {
     deviceIndex: null,
   };
   resetSettingsCache();
+  hoisted.startDragging.mockClear();
+  hoisted.startResizeDragging.mockClear();
   vi.stubGlobal("WebSocket", FakeSocket);
 });
 
 describe("Overlay", () => {
   it("renders the subtitle pill and an unobtrusive status strip without crashing", () => {
-    const { container } = render(<Overlay />);
-    const dragRegions = container.querySelectorAll("[data-tauri-drag-region]");
-    expect(dragRegions.length).toBeGreaterThan(0);
+    render(<Overlay />);
     expect(screen.getByText("Waiting for speech…")).toBeTruthy();
     expect(screen.getByText("Idle")).toBeTruthy();
+  });
+
+  it("starts a window drag on mousedown anywhere on the overlay, including child text", () => {
+    render(<Overlay />);
+    fireEvent.mouseDown(screen.getByText("Waiting for speech…"), { button: 0 });
+    expect(hoisted.startDragging).toHaveBeenCalledTimes(1);
+    fireEvent.mouseDown(screen.getByText("Idle"), { button: 2 });
+    expect(hoisted.startDragging).toHaveBeenCalledTimes(1);
+  });
+
+  it("starts a southeast resize from the corner grip without also starting a drag", () => {
+    render(<Overlay />);
+    fireEvent.mouseDown(screen.getByLabelText("Resize overlay"), { button: 0 });
+    expect(hoisted.startResizeDragging).toHaveBeenCalledWith("SouthEast");
+    expect(hoisted.startDragging).not.toHaveBeenCalled();
   });
 
   it("no longer listens for glossary-saved (each window owns its own socket per the amended SPEC §6)", async () => {

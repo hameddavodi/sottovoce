@@ -119,7 +119,7 @@ export function SubtitleBar({ subtitles, dual, fontSize }: SubtitleBarProps) {
 
   return (
     <div
-      data-tauri-drag-region
+      data-testid="subtitle-pill"
       className="flex w-full flex-col items-center justify-center gap-1 rounded-2xl bg-black/70 px-6 py-3 text-center shadow-lg backdrop-blur select-none"
       style={{ fontSize: `${fontSize}px` }}
     >

@@ -73,7 +73,7 @@ SottoVoce runs as a menu-bar (tray) app.
   known audio-drift caveats.
 - **Overlay**: the floating subtitle bar.
   - Drag anywhere on the bar to move it.
-  - Resize from its edges.
+  - Resize with the grip in the bottom-right corner.
   - Font-size slider in Settings.
   - Toggle **EN-only** vs **IT + EN dual** display.
   - **Click-through** toggle: lets clicks pass through the overlay to the

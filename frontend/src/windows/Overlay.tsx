@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type MouseEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { SubtitleBar } from "../components/SubtitleBar";
 import { DEFAULT_SETTINGS, getSettings, type Settings } from "../lib/settings";
 import { mergeSubtitle, type MergedSubtitle } from "../lib/subtitles";
@@ -17,6 +18,28 @@ import { BackendSocket } from "../lib/ws";
 
 function assertNever(value: never): never {
   throw new Error(`Overlay: unhandled ServerEvent type ${JSON.stringify(value)}`);
+}
+
+/**
+ * Window drag/resize are driven by explicit handlers rather than
+ * `data-tauri-drag-region`: the injected attribute handler only fires when
+ * the mousedown *target itself* carries the attribute, so any child element
+ * (subtitle text, status dot) swallows the drag. A bubbling mousedown on the
+ * overlay root covers the whole surface instead. Undecorated macOS windows
+ * also expose no native resize edges, so resizing gets an explicit corner
+ * grip via `startResizeDragging`.
+ */
+function onOverlayMouseDown(event: MouseEvent<HTMLDivElement>): void {
+  if (event.button !== 0) return;
+  event.preventDefault();
+  void getCurrentWindow().startDragging();
+}
+
+function onResizeGripMouseDown(event: MouseEvent<HTMLDivElement>): void {
+  if (event.button !== 0) return;
+  event.preventDefault();
+  event.stopPropagation();
+  void getCurrentWindow().startResizeDragging("SouthEast");
 }
 
 interface SessionError {
@@ -40,10 +63,7 @@ function StatusStrip({ connState, running, memoryLevel, error }: StatusStripProp
         : "bg-red-500";
 
   return (
-    <div
-      data-tauri-drag-region
-      className="flex h-3 items-center gap-1.5 rounded-full bg-black/40 px-2 text-[9px] leading-none text-white/70"
-    >
+    <div className="flex h-3 items-center gap-1.5 rounded-full bg-black/40 px-2 text-[9px] leading-none text-white/70">
       <span className={`h-1.5 w-1.5 rounded-full ${dotColor}`} aria-hidden="true" />
       <span>{running ? "Recording" : "Idle"}</span>
       {memoryLevel !== "ok" && (
@@ -260,7 +280,10 @@ export default function Overlay() {
   }, []);
 
   return (
-    <div className="flex h-full w-full flex-col items-center justify-end gap-2 bg-transparent p-3">
+    <div
+      onMouseDown={onOverlayMouseDown}
+      className="relative flex h-full w-full flex-col items-center justify-end gap-2 bg-transparent p-3"
+    >
       <SubtitleBar subtitles={subtitles} dual={dual} fontSize={fontSize} />
       <StatusStrip
         connState={connState}
@@ -268,6 +291,21 @@ export default function Overlay() {
         memoryLevel={memoryLevel}
         error={sessionError}
       />
+      <div
+        aria-label="Resize overlay"
+        onMouseDown={onResizeGripMouseDown}
+        className="absolute bottom-1 right-1 h-3.5 w-3.5 cursor-nwse-resize text-white/40 hover:text-white/80"
+      >
+        <svg viewBox="0 0 12 12" className="h-full w-full" aria-hidden="true">
+          <path
+            d="M10 4 4 10M10 8 8 10"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+            fill="none"
+          />
+        </svg>
+      </div>
     </div>
   );
 }
