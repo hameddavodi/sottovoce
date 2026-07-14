@@ -8,11 +8,19 @@
 set -eu
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
-BUNDLED="$DIR/../Resources/sidecar-dist/sottovoce/sottovoce"
-DEV="$DIR/../../../backend/dist/sottovoce/sottovoce"
 
-if [ -x "$BUNDLED" ]; then
-  exec "$BUNDLED" "$@"
-fi
+# Dev needs two depths: `tauri dev` copies this script into
+# src-tauri/target/debug/ (four levels above the repo root's backend/),
+# while its committed home in src-tauri/binaries/ is three levels up.
+for CANDIDATE in \
+  "$DIR/../Resources/sidecar-dist/sottovoce/sottovoce" \
+  "$DIR/../../../backend/dist/sottovoce/sottovoce" \
+  "$DIR/../../../../backend/dist/sottovoce/sottovoce"
+do
+  if [ -x "$CANDIDATE" ]; then
+    exec "$CANDIDATE" "$@"
+  fi
+done
 
-exec "$DEV" "$@"
+echo "sottovoce-daemon launcher: no sidecar binary found (run 'make sidecar')" >&2
+exit 1
