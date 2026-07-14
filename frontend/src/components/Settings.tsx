@@ -21,9 +21,11 @@ import type { AudioDevice } from "../lib/types";
 export interface SettingsProps {
   devices: AudioDevice[];
   onRefreshDevices: () => void;
+  /** macOS 14.4+ AND the bundled helper is resolvable (from `hello.system_audio`). */
+  systemAudioOk: boolean;
 }
 
-export function Settings({ devices, onRefreshDevices }: SettingsProps) {
+export function Settings({ devices, onRefreshDevices, systemAudioOk }: SettingsProps) {
   const [settings, setSettings] = useState<SettingsSchema>(DEFAULT_SETTINGS);
   const [loaded, setLoaded] = useState(false);
 
@@ -50,7 +52,7 @@ export function Settings({ devices, onRefreshDevices }: SettingsProps) {
   }
 
   function handleSourceKindChange(kind: SettingsSchema["sourceKind"]): void {
-    void apply({ sourceKind: kind, deviceIndex: kind === "mic" ? null : settings.deviceIndex });
+    void apply({ sourceKind: kind, deviceIndex: kind === "device" ? settings.deviceIndex : null });
   }
 
   return (
@@ -127,6 +129,9 @@ export function Settings({ devices, onRefreshDevices }: SettingsProps) {
           >
             <option value="mic">Microphone (default)</option>
             <option value="device">Specific device</option>
+            <option value="system" disabled={!systemAudioOk}>
+              System audio (macOS 14.4+)
+            </option>
           </select>
           {settings.sourceKind === "device" && (
             <select
@@ -157,6 +162,22 @@ export function Settings({ devices, onRefreshDevices }: SettingsProps) {
           <p className="text-xs text-neutral-500 dark:text-neutral-400">
             No devices found yet — click Refresh devices.
           </p>
+        )}
+        {settings.sourceKind === "system" && !systemAudioOk ? (
+          <p
+            role="alert"
+            className="rounded border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200"
+          >
+            The saved source “System audio” isn’t available on this Mac (it needs macOS 14.4 or
+            later). Switch to Microphone or a specific device, or use the BlackHole fallback in
+            Setup.
+          </p>
+        ) : (
+          !systemAudioOk && (
+            <p className="text-xs text-neutral-500 dark:text-neutral-400">
+              System audio capture needs macOS 14.4 or later.
+            </p>
+          )
         )}
       </fieldset>
     </div>

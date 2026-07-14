@@ -170,7 +170,7 @@ describe("Main", () => {
     await waitFor(() => expect(socket.readyState).toBe(1));
 
     await act(async () => {
-      sendServerEvent(socket, { type: "hello", version: "1.0.0", models_ready: false, state: "idle" });
+      sendServerEvent(socket, { type: "hello", version: "1.0.0", models_ready: false, state: "idle", system_audio: false });
     });
     expect(screen.getByRole("tab", { name: "Setup" }).getAttribute("aria-selected")).toBe("true");
 
@@ -205,7 +205,7 @@ describe("Main", () => {
     await waitFor(() => expect(socket.readyState).toBe(1));
 
     await act(async () => {
-      sendServerEvent(socket, { type: "hello", version: "1.0.0", models_ready: false, state: "idle" });
+      sendServerEvent(socket, { type: "hello", version: "1.0.0", models_ready: false, state: "idle", system_audio: false });
     });
     await act(async () => {
       sendServerEvent(socket, { type: "status", state: "downloading" });
@@ -243,7 +243,7 @@ describe("Main", () => {
     await waitFor(() => expect(socket.readyState).toBe(1));
 
     await act(async () => {
-      sendServerEvent(socket, { type: "hello", version: "1.0.0", models_ready: false, state: "idle" });
+      sendServerEvent(socket, { type: "hello", version: "1.0.0", models_ready: false, state: "idle", system_audio: false });
     });
     await act(async () => {
       sendServerEvent(socket, {
@@ -328,6 +328,31 @@ describe("Main", () => {
       screen.getByRole("button", { name: /dismiss error/i }).click();
     });
     await waitFor(() => expect(screen.queryByText("ffmpeg not found")).toBeNull());
+  });
+
+  it("passes hello.system_audio down to the Setup tab (native system-audio path)", async () => {
+    render(<Main />);
+    await waitFor(() => expect(FakeSocket.instances.length).toBe(1));
+    const socket = FakeSocket.instances[0];
+    await waitFor(() => expect(socket.readyState).toBe(1));
+
+    // Capability defaults to false until a hello lands → the unavailable note shows.
+    await waitFor(() => expect(screen.getByText(/available on this Mac/i)).toBeTruthy());
+
+    await act(async () => {
+      sendServerEvent(socket, {
+        type: "hello",
+        version: "1.0.0",
+        models_ready: false,
+        state: "idle",
+        system_audio: true,
+      });
+    });
+
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /open system audio settings/i })).toBeTruthy(),
+    );
+    expect(screen.queryByText(/available on this Mac/i)).toBeNull();
   });
 
   describe("theme resolution written to document.documentElement.dataset.theme", () => {

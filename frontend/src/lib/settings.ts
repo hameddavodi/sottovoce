@@ -7,7 +7,7 @@ export interface Settings {
   dual: boolean;
   theme: "auto" | "light" | "dark";
   clickThrough: boolean;
-  sourceKind: "mic" | "device";
+  sourceKind: "mic" | "device" | "system";
   deviceIndex: number | null;
 }
 
@@ -76,17 +76,20 @@ function normalizeDeviceIndex(value: unknown): number | null {
 function normalizeSettings(raw: unknown): Settings {
   if (!isRecord(raw)) return { ...DEFAULT_SETTINGS };
   const { fontSize, dual, theme, clickThrough, sourceKind, deviceIndex } = raw;
+  const normalizedKind: Settings["sourceKind"] =
+    sourceKind === "mic" || sourceKind === "device" || sourceKind === "system"
+      ? sourceKind
+      : DEFAULT_SETTINGS.sourceKind;
   return {
     fontSize: typeof fontSize === "number" ? clampFontSize(fontSize) : DEFAULT_SETTINGS.fontSize,
     dual: typeof dual === "boolean" ? dual : DEFAULT_SETTINGS.dual,
     theme:
       theme === "auto" || theme === "light" || theme === "dark" ? theme : DEFAULT_SETTINGS.theme,
     clickThrough: typeof clickThrough === "boolean" ? clickThrough : DEFAULT_SETTINGS.clickThrough,
-    sourceKind:
-      sourceKind === "mic" || sourceKind === "device"
-        ? sourceKind
-        : DEFAULT_SETTINGS.sourceKind,
-    deviceIndex: normalizeDeviceIndex(deviceIndex),
+    sourceKind: normalizedKind,
+    // A device index only addresses a "device" source; mic/system always
+    // normalize to null (SPEC §3.3), even if a stale value is on disk.
+    deviceIndex: normalizedKind === "device" ? normalizeDeviceIndex(deviceIndex) : null,
   };
 }
 

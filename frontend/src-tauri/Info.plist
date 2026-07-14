@@ -4,5 +4,7 @@
 <dict>
     <key>NSMicrophoneUsageDescription</key>
     <string>SottoVoce captures meeting audio to generate live subtitles. Audio never leaves this Mac.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>SottoVoce captures the audio this Mac plays to generate live subtitles. Audio never leaves this Mac.</string>
 </dict>
 </plist>

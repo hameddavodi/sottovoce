@@ -100,6 +100,13 @@ jobs:
       - name: Rust toolchain components
         run: rustup component add clippy rustfmt
 
+      - name: Build native audiotap helper (make audiotap)
+        # macos-14 runners ship swiftc, so build the Core Audio system-audio
+        # tap helper (plan WP-B) here to guarantee it can't bit-rot. The unit
+        # test jobs use the fake helper fixture and don't depend on this
+        # artifact -- this step is a compile/codesign smoke check only.
+        run: make audiotap
+
       - name: Sidecar resources placeholder
         # tauri.conf.json's bundle.resources maps backend/dist/sottovoce/
         # (produced by `make sidecar`, PyInstaller) into the bundle. This

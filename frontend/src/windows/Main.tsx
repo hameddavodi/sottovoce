@@ -63,6 +63,7 @@ export default function Main() {
   const [connState, setConnState] = useState<ConnState>("connecting");
   const [backendState, setBackendState] = useState<BackendState>("idle");
   const [modelsReady, setModelsReady] = useState(false);
+  const [systemAudioOk, setSystemAudioOk] = useState(false);
   const [devices, setDevices] = useState<AudioDevice[]>([]);
   const [devicesListed, setDevicesListed] = useState(false);
   const [progress, setProgress] = useState<Record<string, DownloadProgressInfo>>({});
@@ -87,6 +88,7 @@ export default function Main() {
         case "hello": {
           setBackendState(event.state);
           setModelsReady(event.models_ready);
+          setSystemAudioOk(event.system_audio);
           if (event.state === "downloading" || event.state === "loading_models") {
             downloadStartedRef.current = true;
           }
@@ -306,10 +308,15 @@ export default function Main() {
             onDownloadModels={sendDownloadModels}
             devices={devices}
             onListDevices={sendListDevices}
+            systemAudioOk={systemAudioOk}
           />
         )}
         {activeTab === "settings" && (
-          <SettingsPanel devices={devices} onRefreshDevices={sendListDevices} />
+          <SettingsPanel
+            devices={devices}
+            onRefreshDevices={sendListDevices}
+            systemAudioOk={systemAudioOk}
+          />
         )}
         {activeTab === "glossary" && <GlossaryEditor onSaved={sendReloadGlossary} />}
         {activeTab === "export" && <ExportPanel />}

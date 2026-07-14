@@ -9,6 +9,9 @@ __pycache__/
 backend/build/
 backend/dist/
 
+# Native helper build output (swiftc -> sottovoce-audiotap, WP-B)
+native/dist/
+
 # Node
 node_modules/
 frontend/dist/

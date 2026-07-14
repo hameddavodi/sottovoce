@@ -21,6 +21,7 @@ export type ErrorCode =
   | "capture_failed"
   | "bad_command"
   | "model_download_failed"
+  | "system_audio_unavailable"
   | "internal";
 
 /** BackendSocket connection lifecycle state (frontend-only concept, not on the wire). */
@@ -46,6 +47,7 @@ export interface HelloEvent {
   version: string;
   models_ready: boolean;
   state: BackendState;
+  system_audio: boolean;
 }
 
 export interface StatusEvent {
@@ -96,7 +98,10 @@ export type ServerEvent =
   | ErrorEvent
   | PongEvent;
 
-export type StartSource = { kind: "mic" } | { kind: "device"; index: number };
+export type StartSource =
+  | { kind: "mic" }
+  | { kind: "device"; index: number }
+  | { kind: "system" };
 
 export interface StartCommand {
   type: "start";

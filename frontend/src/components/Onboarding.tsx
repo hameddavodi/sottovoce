@@ -29,6 +29,8 @@ export interface OnboardingProps {
   onDownloadModels: () => void;
   devices: AudioDevice[];
   onListDevices: () => void;
+  /** macOS 14.4+ AND the bundled helper is resolvable (from `hello.system_audio`). */
+  systemAudioOk: boolean;
 }
 
 function formatMb(bytes: number): string {
@@ -145,9 +147,10 @@ type MicrophoneStatus = "authorized" | "denied" | "restricted" | "not_determined
 interface AudioStepProps {
   devices: AudioDevice[];
   onListDevices: () => void;
+  systemAudioOk: boolean;
 }
 
-function AudioStep({ devices, onListDevices }: AudioStepProps) {
+function AudioStep({ devices, onListDevices, systemAudioOk }: AudioStepProps) {
   const [installState, setInstallState] = useState<BlackholeInstallState>("idle");
   const [logLines, setLogLines] = useState<string[]>([]);
   const [verifyNote, setVerifyNote] = useState<string | null>(null);
@@ -177,6 +180,15 @@ function AudioStep({ devices, onListDevices }: AudioStepProps) {
     } catch {
       // Best-effort -- the instructional text already tells the user the
       // manual path (System Settings → Privacy & Security → Microphone).
+    }
+  }
+
+  async function handleOpenSystemAudioSettings(): Promise<void> {
+    try {
+      await invoke("open_system_audio_settings");
+    } catch {
+      // Best-effort -- the instructional text names the manual path (System
+      // Settings → Privacy & Security → Screen & System Audio Recording).
     }
   }
 
@@ -288,6 +300,39 @@ function AudioStep({ devices, onListDevices }: AudioStepProps) {
         <h3 className="text-sm font-medium text-neutral-900 dark:text-neutral-100">
           Capturing system audio (Teams / Meet / Zoom)
         </h3>
+        {systemAudioOk ? (
+          <>
+            <p className="mt-2 text-sm text-neutral-600 dark:text-neutral-400">
+              On macOS 14.4 or later, open the <strong>Settings</strong> tab and set{" "}
+              <strong>Audio input source</strong> to <strong>System audio</strong>. SottoVoce then
+              captures whatever this Mac plays (Teams, Meet, Zoom, a browser tab) — no extra
+              software or virtual audio driver needed.
+            </p>
+            <p className="mt-2 text-sm text-neutral-600 dark:text-neutral-400">
+              The first time you click <strong>Start</strong>, macOS shows a one-time{" "}
+              <strong>System Audio Recording</strong> prompt — allow it so SottoVoce can hear the
+              meeting. If you don’t see the prompt, or denied it earlier, open the setting manually:
+            </p>
+            <button
+              type="button"
+              onClick={() => void handleOpenSystemAudioSettings()}
+              className="mt-3 rounded border border-neutral-300 px-3 py-1.5 text-sm font-medium text-neutral-900 dark:border-neutral-600 dark:text-neutral-100"
+            >
+              Open System Audio Settings
+            </button>
+          </>
+        ) : (
+          <p className="mt-2 text-sm text-amber-600 dark:text-amber-400">
+            Native system-audio capture isn’t available on this Mac (it needs macOS 14.4 or later).
+            Use the BlackHole fallback below instead.
+          </p>
+        )}
+      </div>
+
+      <details className="mt-4 border-t border-neutral-200 pt-4 dark:border-neutral-700">
+        <summary className="cursor-pointer text-sm font-medium text-neutral-900 dark:text-neutral-100">
+          Fallback for macOS 14.0–14.3 (BlackHole)
+        </summary>
 
         {blackholeDetected ? (
           <p className="mt-2 flex items-center gap-1.5 text-sm text-emerald-600 dark:text-emerald-400">
@@ -382,7 +427,7 @@ function AudioStep({ devices, onListDevices }: AudioStepProps) {
         >
           Re-check devices
         </button>
-      </div>
+      </details>
     </section>
   );
 }
@@ -395,6 +440,7 @@ export function Onboarding({
   onDownloadModels,
   devices,
   onListDevices,
+  systemAudioOk,
 }: OnboardingProps) {
   return (
     <div className="flex flex-col gap-4">
@@ -405,7 +451,7 @@ export function Onboarding({
         downloadErrorMessage={downloadErrorMessage}
         onDownloadModels={onDownloadModels}
       />
-      <AudioStep devices={devices} onListDevices={onListDevices} />
+      <AudioStep devices={devices} onListDevices={onListDevices} systemAudioOk={systemAudioOk} />
     </div>
   );
 }

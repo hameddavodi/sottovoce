@@ -5,6 +5,29 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-07-14
+
+### Added
+
+- **Native system-audio capture (macOS 14.4+)**: a new **System audio** source
+  captures everything the Mac plays — meeting apps, browser, media — directly
+  through macOS Core Audio process taps, with no BlackHole or virtual audio
+  driver. Selectable in Settings once the app detects macOS 14.4+ and the
+  bundled `sottovoce-audiotap` helper; the first Start triggers a one-time
+  **"System Audio Recording"** permission prompt attributed to SottoVoce, after
+  which subtitles flow while you keep hearing the audio normally. Capture keeps
+  running across output-device switches (e.g. plugging in headphones).
+- **`NSAudioCaptureUsageDescription`** Info.plist entry and an "Open settings"
+  deep link to the Screen & System Audio Recording pane for the denied /
+  missed-prompt case.
+
+### Changed
+
+- **BlackHole demoted to a fallback**: the BlackHole + Multi-Output Device flow
+  is now the system-audio path only for macOS 14.0–14.3, where native taps are
+  unavailable. Its onboarding wizard moves under a collapsed
+  "Fallback for macOS 14.0–14.3" section; the manual steps are unchanged.
+
 ## [1.0.0] - 2026-07-12
 
 Initial release.

@@ -19,6 +19,13 @@ use crate::state::{AppState, BackendInfo};
 const MIC_SETTINGS_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone";
 
+/// System Settings deep-link to the "Screen & System Audio Recording" pane
+/// (its "System Audio Recording Only" section) -- same documented
+/// `x-apple.systempreferences` scheme as `MIC_SETTINGS_URL`, with the
+/// `Privacy_AudioCapture` anchor (macOS 15+). See `open_system_audio_settings`.
+const SYSTEM_AUDIO_SETTINGS_URL: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture";
+
 /// `~/Library/Application Support/SottoVoce/glossary.json` -- must
 /// byte-match the backend's `glossary_path()` (SPEC §6, ADR-8).
 fn glossary_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -170,7 +177,10 @@ pub fn install_blackhole(app: AppHandle) -> Result<(), String> {
                     let _ = app.emit("blackhole-install-output", line);
                 }
                 CommandEvent::Error(err) => {
-                    let _ = app.emit("blackhole-install-output", format!("osascript error: {err}"));
+                    let _ = app.emit(
+                        "blackhole-install-output",
+                        format!("osascript error: {err}"),
+                    );
                 }
                 CommandEvent::Terminated(payload) => {
                     terminal_opened = payload.code == Some(0);
@@ -237,4 +247,42 @@ pub fn open_mic_settings() -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+/// Opens System Settings directly to the "Screen & System Audio Recording"
+/// pane (its "System Audio Recording Only" section), for the "denied" /
+/// no-prompt case surfaced in the Onboarding audio step -- macOS never
+/// re-prompts once a user has denied system-audio access, so this is the only
+/// way back in (mirrors `open_mic_settings`; SPEC §3.4).
+///
+/// There is deliberately NO system-audio permission pre-request here, and none
+/// in `permissions.rs` either: macOS exposes no public TCC API to pre-request
+/// or even query system-audio-capture authorization (only private framework
+/// calls, which we do not use). The prompt fires inside the process that starts
+/// the tap IO -- the bundled `sottovoce-audiotap` helper -- on the first Start,
+/// not here. Do not "fix" the asymmetry with `open_mic_settings`.
+/// See docs/plans/system-audio-capture.md §1.2.
+#[tauri::command]
+pub fn open_system_audio_settings() -> Result<(), String> {
+    std::process::Command::new("/usr/bin/open")
+        .arg(SYSTEM_AUDIO_SETTINGS_URL)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The pane anchor's live behavior (does it land on "Screen & System Audio
+    // Recording"?) is run-only; this just pins the constant so a typo can't
+    // silently ship a URL that opens the wrong pane.
+    #[test]
+    fn system_audio_settings_url_uses_the_audio_capture_anchor() {
+        assert_eq!(
+            SYSTEM_AUDIO_SETTINGS_URL,
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture"
+        );
+    }
 }

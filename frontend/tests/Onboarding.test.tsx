@@ -56,6 +56,7 @@ function makeProps(overrides: Partial<OnboardingProps> = {}): OnboardingProps {
     onDownloadModels: vi.fn(),
     devices: [],
     onListDevices: vi.fn(),
+    systemAudioOk: true,
     ...overrides,
   };
 }
@@ -217,6 +218,41 @@ describe("Onboarding — audio / BlackHole step", () => {
     });
     await waitFor(() => expect(screen.getByText(/isn't installed yet/i)).toBeTruthy());
     expect(screen.queryByText(/^installed$/i)).toBeNull();
+  });
+});
+
+describe("Onboarding — native system-audio (primary path)", () => {
+  it("shows the native system-audio path and a manual-settings button when supported", () => {
+    render(<Onboarding {...makeProps({ systemAudioOk: true })} />);
+
+    expect(screen.getByText(/system audio recording/i)).toBeTruthy();
+    expect(screen.getByRole("button", { name: /open system audio settings/i })).toBeTruthy();
+    // No unavailable note when it's supported.
+    expect(screen.queryByText(/available on this Mac/i)).toBeNull();
+  });
+
+  it("invokes open_system_audio_settings when the manual-settings button is clicked", async () => {
+    render(<Onboarding {...makeProps({ systemAudioOk: true })} />);
+
+    await act(async () => {
+      screen.getByRole("button", { name: /open system audio settings/i }).click();
+    });
+    expect(hoisted.invokeCalls.some((c) => c.cmd === "open_system_audio_settings")).toBe(true);
+  });
+
+  it("shows the unavailable note and no manual-settings button when unsupported", () => {
+    render(<Onboarding {...makeProps({ systemAudioOk: false })} />);
+
+    expect(screen.getByText(/available on this Mac/i)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /open system audio settings/i })).toBeNull();
+  });
+
+  it("demotes the BlackHole wizard under a 'Fallback for macOS 14.0–14.3' disclosure", () => {
+    render(<Onboarding {...makeProps({ systemAudioOk: true, devices: [{ index: 0, name: "MacBook Pro Microphone" }] })} />);
+
+    expect(screen.getByText(/fallback for macOS 14\.0/i)).toBeTruthy();
+    // The wizard internals still render inside the disclosure (untouched).
+    expect(screen.getByRole("button", { name: /^install blackhole$/i })).toBeTruthy();
   });
 });
 

@@ -91,6 +91,26 @@ describe("settings", () => {
     expect((await getSettings({ loadStore: async () => store })).deviceIndex).toBe(3);
   });
 
+  it("accepts the 'system' source kind (SPEC §3.3)", async () => {
+    const store = new FakeStore();
+    store.data.set("settings", { ...DEFAULT_SETTINGS, sourceKind: "system" });
+    expect((await getSettings({ loadStore: async () => store })).sourceKind).toBe("system");
+  });
+
+  it("nulls deviceIndex whenever the source kind is not 'device' (system)", async () => {
+    const store = new FakeStore();
+    store.data.set("settings", { ...DEFAULT_SETTINGS, sourceKind: "system", deviceIndex: 3 });
+    const settings = await getSettings({ loadStore: async () => store });
+    expect(settings.sourceKind).toBe("system");
+    expect(settings.deviceIndex).toBeNull();
+  });
+
+  it("nulls a stale deviceIndex persisted alongside the 'mic' source kind", async () => {
+    const store = new FakeStore();
+    store.data.set("settings", { ...DEFAULT_SETTINGS, sourceKind: "mic", deviceIndex: 5 });
+    expect((await getSettings({ loadStore: async () => store })).deviceIndex).toBeNull();
+  });
+
   it("updateSettings persists via store.set + store.save and emits the full settings object", async () => {
     const store = new FakeStore();
     const emit = vi.fn(async () => {});

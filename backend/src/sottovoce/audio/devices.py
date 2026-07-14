@@ -1,4 +1,5 @@
-"""ffmpeg discovery and avfoundation audio device listing (SPEC §4, ADR-9).
+"""ffmpeg / sottovoce-audiotap discovery and avfoundation audio device listing
+(SPEC §4, ADR-9, ADR-17).
 
 ``ffmpeg -f avfoundation -list_devices true -i ""`` exits non-zero by design
 (it always fails to actually open the dummy input after listing); that is
@@ -8,9 +9,13 @@ in stderr. Devices are reported on stderr, never stdout.
 
 import logging
 import os
+import platform
 import re
 import shutil
 import subprocess
+import sys
+from collections.abc import Callable
+from pathlib import Path
 
 from sottovoce.events import AudioDevice
 
@@ -18,6 +23,12 @@ logger = logging.getLogger(__name__)
 
 # ADR-9 resolution order: $SOTTOVOCE_FFMPEG -> this Homebrew path -> $PATH.
 _FALLBACK_FFMPEG = "/opt/homebrew/bin/ffmpeg"
+
+# System-audio helper (ADR-17). Env var + binary name are cross-agent contracts
+# (plan §3.4); the minimum macOS release for Core Audio process taps is 14.4.
+_AUDIOTAP_ENV = "SOTTOVOCE_AUDIOTAP"
+_AUDIOTAP_BINARY = "sottovoce-audiotap"
+_MIN_SYSTEM_AUDIO_VERSION = (14, 4)
 
 _LIST_DEVICES_TIMEOUT_SECONDS = 10.0
 _STDERR_LOG_TAIL = 500
@@ -46,6 +57,59 @@ def find_ffmpeg() -> str | None:
 
 def _is_executable(path: str) -> bool:
     return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def find_audiotap() -> str | None:
+    """Resolve the ``sottovoce-audiotap`` helper path (ADR-17, plan D3/§3.4).
+
+    Order (mirrors ``find_ffmpeg``): ``$SOTTOVOCE_AUDIOTAP`` ->
+    ``Path(sys.executable).parent / "sottovoce-audiotap"`` (the frozen
+    PyInstaller onedir; also correct under ``backend/dist/sottovoce/`` in dev)
+    -> ``PATH`` lookup via ``shutil.which``. Each candidate is validated (exists
+    and is executable) before being accepted; an invalid candidate falls through
+    to the next step. Returns ``None`` when nothing resolves.
+    """
+    env_helper = os.environ.get(_AUDIOTAP_ENV)
+    if env_helper and _is_executable(env_helper):
+        return env_helper
+    bundled = str(Path(sys.executable).parent / _AUDIOTAP_BINARY)
+    if _is_executable(bundled):
+        return bundled
+    return shutil.which(_AUDIOTAP_BINARY)
+
+
+def _current_mac_release() -> str:
+    """The macOS release string, e.g. ``'14.4'`` (``platform.mac_ver()[0]``)."""
+    return platform.mac_ver()[0]
+
+
+def _mac_version_at_least(release: str, minimum: tuple[int, int]) -> bool:
+    """Whether a ``platform.mac_ver()[0]`` release string (e.g. ``'14.4.1'``) is
+    >= ``minimum`` on its (major, minor) components. A blank/unparseable release
+    (e.g. off a non-macOS host) counts as below the minimum."""
+    parts = release.split(".")
+    try:
+        major = int(parts[0])
+        minor = int(parts[1]) if len(parts) > 1 else 0
+    except (IndexError, ValueError):
+        return False
+    return (major, minor) >= minimum
+
+
+def system_audio_supported(
+    *,
+    mac_release: Callable[[], str] = _current_mac_release,
+    find_audiotap_fn: Callable[[], str | None] = find_audiotap,
+) -> bool:
+    """Whether native system-audio capture is available (ADR-17, plan D5).
+
+    ``True`` iff macOS is >= 14.4 (Core Audio process-tap TCC category) AND the
+    ``sottovoce-audiotap`` helper is resolvable. The version source and helper
+    resolver are injectable so tests can drive both without a real macOS build.
+    """
+    if not _mac_version_at_least(mac_release(), _MIN_SYSTEM_AUDIO_VERSION):
+        return False
+    return find_audiotap_fn() is not None
 
 
 def parse_device_listing(stderr_text: str) -> list[AudioDevice]:

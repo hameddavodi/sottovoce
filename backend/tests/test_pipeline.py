@@ -70,7 +70,7 @@ class FakeServer:
     def __init__(self, port: int = 54_321) -> None:
         self._port = port
         self.broadcasts: list[str] = []
-        self.snapshots: list[tuple[str, bool]] = []
+        self.snapshots: list[tuple[str, bool, bool]] = []
         self.started = False
         self.stopped = False
 
@@ -84,8 +84,8 @@ class FakeServer:
     async def broadcast_json(self, payload: str) -> None:
         self.broadcasts.append(payload)
 
-    def set_snapshot(self, state: str, models_ready: bool) -> None:
-        self.snapshots.append((state, models_ready))
+    def set_snapshot(self, state: str, models_ready: bool, system_audio: bool) -> None:
+        self.snapshots.append((state, models_ready, system_audio))
 
     def events(self) -> list[dict[str, Any]]:
         return [json.loads(p) for p in self.broadcasts]
@@ -326,6 +326,7 @@ class Harness:
     llm: FakeLLMEngine
     vad: FakeVAD
     captures: list[FakeCapture] = field(default_factory=list)
+    system_capture_helpers: list[str] = field(default_factory=list)
 
 
 def make_harness(
@@ -333,6 +334,9 @@ def make_harness(
     *,
     manager_ready: bool = True,
     find_ffmpeg_fn: Callable[[], str | None] | None = None,
+    find_audiotap_fn: Callable[[], str | None] | None = None,
+    system_audio_supported_fn: Callable[[], bool] | None = None,
+    system_capture_factory: Callable[[str], CaptureProtocol] | None = None,
     list_audio_devices_fn: Callable[[str], list[AudioDevice]] | None = None,
     rss_mb_fn: Callable[[], int] | None = None,
     wav_file: Path | None = None,
@@ -346,6 +350,7 @@ def make_harness(
     llm = FakeLLMEngine()
     vad = FakeVAD()
     captures: list[FakeCapture] = []
+    system_capture_helpers: list[str] = []
 
     def server_factory(
         token: str, on_command: Callable[..., Any], port: int
@@ -369,6 +374,12 @@ def make_harness(
         captures.append(capture)
         return capture
 
+    def default_system_capture_factory(helper: str) -> CaptureProtocol:
+        capture = FakeCapture(start_error=capture_start_error)
+        captures.append(capture)
+        system_capture_helpers.append(helper)
+        return capture
+
     glossary_file = tmp_path / "glossary.json"
     glossary_file.write_text('{"entries": []}', encoding="utf-8")
 
@@ -383,12 +394,15 @@ def make_harness(
         wav_file_paced=wav_file_paced,
         server_factory=server_factory,
         capture_factory=capture_factory,
+        system_capture_factory=system_capture_factory or default_system_capture_factory,
         asr_factory=asr_factory,
         llm_factory=llm_factory,
         vad_factory=vad_factory,
         manager_factory=manager_factory,
         glossary_factory=glossary_factory,
         find_ffmpeg_fn=find_ffmpeg_fn or (lambda: "/usr/bin/fake-ffmpeg"),
+        find_audiotap_fn=find_audiotap_fn or (lambda: None),
+        system_audio_supported_fn=system_audio_supported_fn or (lambda: False),
         list_audio_devices_fn=list_audio_devices_fn or (lambda ffmpeg: []),
         rss_mb_fn=rss_mb_fn or (lambda: 0),
         clock_fn=clock_fn or time.monotonic,
@@ -401,6 +415,7 @@ def make_harness(
         llm=llm,
         vad=vad,
         captures=captures,
+        system_capture_helpers=system_capture_helpers,
     )
 
 
@@ -449,7 +464,7 @@ async def test_hello_snapshot_reflects_disk_state_true_without_any_warmup(
 
     # models_ready is disk-derived (manager.all_ready()): true immediately, even
     # though no engine has ever been constructed.
-    assert harness.server.snapshots[-1] == ("idle", True)
+    assert harness.server.snapshots[-1] == ("idle", True, False)
     assert harness.asr.warmup_calls == 0
     assert harness.llm.warmup_calls == 0
 
@@ -460,7 +475,7 @@ async def test_hello_snapshot_reflects_disk_state_false_when_not_downloaded(
     harness = make_harness(tmp_path, manager_ready=False)
     await harness.pipeline.start()
 
-    assert harness.server.snapshots[-1] == ("idle", False)
+    assert harness.server.snapshots[-1] == ("idle", False, False)
 
 
 async def test_start_with_models_not_on_disk_emits_error_and_never_constructs_engines(
@@ -1378,6 +1393,71 @@ async def test_start_device_then_stop_transitions_to_stopped(tmp_path: Path) -> 
     await _wait_until(lambda: harness.server.events_of_type("status")[-1]["state"] == "stopped")
 
 
+async def test_start_system_routes_to_system_capture_factory_when_supported(
+    tmp_path: Path,
+) -> None:
+    harness = make_harness(
+        tmp_path,
+        system_audio_supported_fn=lambda: True,
+        find_audiotap_fn=lambda: "/fake/sottovoce-audiotap",
+    )
+    pipeline = harness.pipeline
+    await pipeline.start()
+    await _ensure_engines(harness)
+
+    await pipeline._on_command(StartCmd(kind="system", index=None))
+    await _wait_until(lambda: harness.server.events_of_type("status")[-1]["state"] == "running")
+
+    # routed through the system helper factory (not the ffmpeg capture factory),
+    # with the resolved helper path
+    assert harness.system_capture_helpers == ["/fake/sottovoce-audiotap"]
+    assert len(harness.captures) == 1
+    assert harness.captures[0].start_calls == 1
+
+
+async def test_start_system_gating_failure_broadcasts_system_audio_unavailable(
+    tmp_path: Path,
+) -> None:
+    harness = make_harness(tmp_path, system_audio_supported_fn=lambda: False)
+    pipeline = harness.pipeline
+    await pipeline.start()
+
+    await pipeline._on_command(StartCmd(kind="system", index=None))
+    await _wait_until(lambda: harness.server.events_of_type("error") != [])
+
+    error = harness.server.events_of_type("error")[0]
+    assert error["code"] == "system_audio_unavailable"
+    assert "14.4" in error["message"]
+    # gating happens before loading_models, so the state machine stays idle and
+    # no engine is warmed or capture created
+    assert harness.captures == []
+    assert harness.asr.warmup_calls == 0
+    states = [s["state"] for s in harness.server.events_of_type("status")]
+    assert "running" not in states
+    assert "loading_models" not in states
+    assert pipeline._state == "idle"
+
+
+async def test_start_system_does_not_require_ffmpeg(tmp_path: Path) -> None:
+    """System audio skips ffmpeg resolution entirely: a missing ffmpeg must not
+    block a system-source start (only mic/device need it)."""
+    harness = make_harness(
+        tmp_path,
+        find_ffmpeg_fn=lambda: None,
+        system_audio_supported_fn=lambda: True,
+        find_audiotap_fn=lambda: "/fake/sottovoce-audiotap",
+    )
+    pipeline = harness.pipeline
+    await pipeline.start()
+    await _ensure_engines(harness)
+
+    await pipeline._on_command(StartCmd(kind="system", index=None))
+    await _wait_until(lambda: harness.server.events_of_type("status")[-1]["state"] == "running")
+
+    assert harness.server.events_of_type("error") == []
+    assert harness.system_capture_helpers == ["/fake/sottovoce-audiotap"]
+
+
 async def test_list_devices_broadcasts_devices_event(tmp_path: Path) -> None:
     devices = [AudioDevice(0, "Built-in Microphone")]
     harness = make_harness(tmp_path, list_audio_devices_fn=lambda ffmpeg: devices)
@@ -1479,7 +1559,7 @@ async def test_download_models_progress_and_transitions_to_idle(tmp_path: Path) 
     await pipeline.start()
 
     # models_ready reflects disk state; false before download, per the initial hello snapshot
-    assert harness.server.snapshots[-1] == ("idle", False)
+    assert harness.server.snapshots[-1] == ("idle", False, False)
 
     await pipeline._on_command(DownloadModelsCmd())
     await _wait_until(lambda: harness.server.events_of_type("status")[-1]["state"] == "idle")
@@ -1499,7 +1579,7 @@ async def test_download_models_progress_and_transitions_to_idle(tmp_path: Path) 
     assert harness.asr.warmup_calls == 0
     assert harness.llm.warmup_calls == 0
     # the idle snapshot right after a successful download already reports models_ready=true
-    assert harness.server.snapshots[-1] == ("idle", True)
+    assert harness.server.snapshots[-1] == ("idle", True, False)
 
 
 async def test_download_models_failure_emits_error_and_returns_to_idle(tmp_path: Path) -> None:

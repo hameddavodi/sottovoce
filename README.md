@@ -58,10 +58,20 @@ SottoVoce runs as a menu-bar (tray) app.
   menu item.
 - **Mic mode**: zero setup — SottoVoce captures your default microphone and
   transcribes what it hears.
-- **System-audio mode**: capture the audio of a meeting app (Zoom, Teams,
-  Meet) instead of your mic, via [BlackHole](#model-licenses--third-party-tools).
-  Open the in-app setup wizard (Main window → Onboarding) to install
-  BlackHole and configure it automatically. In short, the wizard:
+- **System-audio mode (macOS 14.4+)**: the primary way to caption a meeting
+  app (Zoom, Teams, Meet) or anything else your Mac plays — no virtual driver,
+  no setup. SottoVoce captures the system audio mix directly via macOS Core
+  Audio process taps. Pick **System audio** in Settings; the first time you
+  press Start, macOS shows a one-time **"System Audio Recording"** permission
+  prompt (attributed to SottoVoce) — grant it and English subtitles flow. You
+  keep hearing the meeting normally; nothing is routed away from your speakers.
+  See [Troubleshooting](#troubleshooting) if the prompt is missed or denied.
+- **System-audio via BlackHole (macOS 14.0–14.3 fallback)**: on macOS versions
+  older than 14.4, the native tap is unavailable, so system-audio capture falls
+  back to [BlackHole](#model-licenses--third-party-tools). Open the in-app setup
+  wizard (Main window → Onboarding → the "Fallback for macOS 14.0–14.3"
+  section) to install BlackHole and configure it automatically. In short, the
+  wizard:
   1. Installs the `blackhole-2ch` Homebrew cask.
   2. Guides you to create a **Multi-Output Device** in Audio MIDI Setup that
      combines BlackHole with your speakers, so you still hear the meeting
@@ -91,7 +101,7 @@ SottoVoce runs as a menu-bar (tray) app.
 ## Architecture
 
 ```text
- ffmpeg (avfoundation)
+ ffmpeg (mic/device)  ·  sottovoce-audiotap (system audio, Core Audio tap)
         │  16 kHz mono f32le frames
         ▼
  Silero VAD (onnxruntime)
@@ -177,7 +187,29 @@ Terminal instead, where the user can authenticate.
 
 ## Troubleshooting
 
-**BlackHole not detected in the device list**
+**No system audio captured (macOS 14.4+, native mode)**
+- The permission prompt appears only **once**, the first time you press Start
+  in System-audio mode. If you dismissed it, or subtitles stay blank while the
+  Mac is clearly playing sound, grant access manually: System Settings →
+  Privacy & Security → **Screen & System Audio Recording** → **System Audio
+  Recording Only**, and enable SottoVoce. (The in-app "Open settings" button
+  in Onboarding links straight to this pane.)
+- If SottoVoce never appears there, or the grant seems stuck, reset it and
+  relaunch so the prompt can fire again:
+  ```bash
+  tccutil reset SystemAudioCaptureRequests it.sottovoce.app
+  ```
+- **Grant lost after rebuilding the app**: the permission is keyed to the
+  app's signing identity, and local builds are ad-hoc signed (identity `-`),
+  which changes on every rebuild. So a freshly rebuilt SottoVoce is treated as
+  a new app and re-prompts (or needs a re-grant) — expected in development,
+  invisible to users of a given released build. Same behavior as the
+  microphone grant.
+- macOS exposes no way to tell "permission denied" apart from "the Mac is
+  simply silent"; if capture yields only silence, check the grant above before
+  assuming a bug.
+
+**BlackHole (macOS 14.0–14.3 fallback) not detected in the device list**
 - Confirm the cask installed: `brew list --cask blackhole-2ch`.
 - Re-run the in-app install step, or install manually:
   `brew install --cask blackhole-2ch`.
@@ -253,7 +285,9 @@ The SottoVoce application itself is MIT licensed — see [LICENSE](LICENSE).
 - **ffmpeg** — LGPL/GPL depending on build configuration. Installed by the
   user via `brew install ffmpeg` (or by `make setup`); never bundled inside
   the app.
-- **BlackHole** — GPLv3. Installed by the user via the in-app wizard
+- **BlackHole** — GPLv3. Only needed as the system-audio fallback on macOS
+  14.0–14.3; on 14.4+ SottoVoce captures system audio natively via Core Audio
+  taps with no driver. Installed by the user via the in-app wizard
   (`brew install --cask blackhole-2ch`); never bundled inside the app.
 
 ---
@@ -287,9 +321,9 @@ The SottoVoce application itself is MIT licensed — see [LICENSE](LICENSE).
 
 ### Tests
 
-323 backend unit/integration tests (`pytest`, integration tests requiring
-real models or binaries auto-skip when the asset is absent), 96 frontend
-tests (`vitest`), and 11 Rust tests (`cargo test`). Run `make test` for all.
+372 backend unit/integration tests (`pytest`, integration tests requiring
+real models or binaries auto-skip when the asset is absent), 129 frontend
+tests (`vitest`), and 21 Rust tests (`cargo test`). Run `make test` for all.
 A headless end-to-end smoke test (`make e2e`) drives the real pipeline over a
 bundled Italian fixture.
 

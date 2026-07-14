@@ -79,6 +79,7 @@ async def test_valid_token_connects_and_receives_hello(
             "version": "1.0.0",
             "models_ready": False,
             "state": "idle",
+            "system_audio": False,
         }
 
 
@@ -86,11 +87,12 @@ async def test_hello_snapshot_reflects_latest_set_snapshot(
     server: tuple[SubtitleServer, int],
 ) -> None:
     srv, port = server
-    srv.set_snapshot("running", True)
+    srv.set_snapshot("running", True, True)
     async with connect(_uri(port)) as ws:
         event = await _recv_json(ws)
         assert event["state"] == "running"
         assert event["models_ready"] is True
+        assert event["system_audio"] is True
 
 
 # --- (2) wrong / absent token -> HTTP 401 -------------------------------------

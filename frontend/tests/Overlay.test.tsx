@@ -15,7 +15,7 @@ interface SettingsOverride {
   dual: boolean;
   theme: "auto" | "light" | "dark";
   clickThrough: boolean;
-  sourceKind: "mic" | "device";
+  sourceKind: "mic" | "device" | "system";
   deviceIndex: number | null;
 }
 
@@ -249,6 +249,32 @@ describe("Overlay", () => {
     expect(socket.sent).toEqual([JSON.stringify({ type: "start", source: { kind: "mic" } })]);
   });
 
+  it("tray-toggle-run sends a system start (no index) when sourceKind is system", async () => {
+    hoisted.settingsOverride = {
+      fontSize: 24,
+      dual: false,
+      theme: "auto",
+      clickThrough: false,
+      sourceKind: "system",
+      deviceIndex: null,
+    };
+    render(<Overlay />);
+
+    await waitFor(() => expect(FakeSocket.instances.length).toBe(1));
+    const socket = FakeSocket.instances[0];
+    await waitFor(() => expect(socket.readyState).toBe(1));
+    await waitFor(() => expect(hoisted.listenHandlers.has("tray-toggle-run")).toBe(true));
+    await waitFor(() =>
+      expect(hoisted.invokeCalls.some((c) => c.cmd === "set_click_through")).toBe(true),
+    );
+
+    socket.sent = [];
+    await act(async () => {
+      hoisted.listenHandlers.get("tray-toggle-run")?.({ payload: undefined });
+    });
+    expect(socket.sent).toEqual([JSON.stringify({ type: "start", source: { kind: "system" } })]);
+  });
+
   async function mountOpenSocket(): Promise<FakeSocket> {
     render(<Overlay />);
     await waitFor(() => expect(FakeSocket.instances.length).toBe(1));
@@ -309,7 +335,7 @@ describe("Overlay", () => {
     // A hello after a daemon restart overwrites the previous state with "idle";
     // the following running must still be treated as a fresh session.
     await act(async () => {
-      sendEvent(socket, { type: "hello", version: "1.0.0", models_ready: true, state: "idle" });
+      sendEvent(socket, { type: "hello", version: "1.0.0", models_ready: true, state: "idle", system_audio: false });
       sendEvent(socket, { type: "status", state: "running" });
       sendEvent(socket, {
         type: "subtitle", seq: 0, tier: "raw", it: "fresco", en: "Fresh after restart",
@@ -330,6 +356,23 @@ describe("Overlay", () => {
 
     await waitFor(() => expect(screen.getByText("microphone busy")).toBeTruthy());
     // Still idle — the error is visible without ever having reached running.
+    expect(screen.getByText("Idle")).toBeTruthy();
+  });
+
+  it("surfaces a system_audio_unavailable error in the status strip", async () => {
+    const socket = await mountOpenSocket();
+
+    await act(async () => {
+      sendEvent(socket, {
+        type: "error",
+        code: "system_audio_unavailable",
+        message: "System-audio capture needs macOS 14.4+",
+      });
+    });
+
+    await waitFor(() =>
+      expect(screen.getByText(/system-audio capture needs macos 14\.4/i)).toBeTruthy(),
+    );
     expect(screen.getByText("Idle")).toBeTruthy();
   });
 

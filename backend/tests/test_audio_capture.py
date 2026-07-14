@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from sottovoce.audio.capture import AudioCapture
+from sottovoce.audio.capture import AudioCapture, SystemAudioCapture
 from sottovoce.config import FRAME_SAMPLES
 
 _FAKE_FFMPEG_SOURCE = '''\
@@ -100,6 +100,66 @@ def fake_ffmpeg(tmp_path: Path) -> Path:
     """Generate an executable fake-ffmpeg script into tmp_path."""
     script = tmp_path / "fake_ffmpeg"
     script.write_text(f"#!{sys.executable}\n{_FAKE_FFMPEG_SOURCE}")
+    script.chmod(script.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+    return script
+
+
+_FAKE_AUDIOTAP_SOURCE = '''\
+"""Fake sottovoce-audiotap: writes a deterministic f32le pattern to stdout,
+ignoring argv; optionally exits cleanly on stdin EOF (parent-death safety)."""
+import os
+import signal
+import struct
+import sys
+import threading
+import time
+
+
+def main() -> None:
+    frame_samples = int(os.environ.get("FAKE_FRAME_SAMPLES", "512"))
+    frame_count = int(os.environ.get("FAKE_FRAME_COUNT", "3"))
+    exit_code = int(os.environ.get("FAKE_EXIT_CODE", "0"))
+    stderr_text = os.environ.get("FAKE_STDERR_TEXT", "")
+    watch_stdin = os.environ.get("FAKE_WATCH_STDIN") == "1"
+    ignore_sigterm = os.environ.get("FAKE_IGNORE_SIGTERM") == "1"
+    hang_after = os.environ.get("FAKE_HANG_AFTER") == "1"
+
+    if ignore_sigterm:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+    if watch_stdin:
+        def _watch() -> None:
+            sys.stdin.buffer.read()  # blocks until the parent closes stdin (EOF)
+            os._exit(0)
+
+        threading.Thread(target=_watch, daemon=True).start()
+
+    out = sys.stdout.buffer
+    for frame_i in range(frame_count):
+        samples = [float(frame_i) + i * 0.001 for i in range(frame_samples)]
+        out.write(struct.pack(f"<{frame_samples}f", *samples))
+        out.flush()
+
+    if stderr_text:
+        sys.stderr.write(stderr_text)
+        sys.stderr.flush()
+
+    if hang_after:
+        time.sleep(60)
+
+    sys.exit(exit_code)
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+@pytest.fixture
+def fake_audiotap(tmp_path: Path) -> Path:
+    """Generate an executable fake sottovoce-audiotap script into tmp_path."""
+    script = tmp_path / "fake_audiotap"
+    script.write_text(f"#!{sys.executable}\n{_FAKE_AUDIOTAP_SOURCE}")
     script.chmod(script.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
     return script
 
@@ -381,3 +441,82 @@ class TestQueueOverflow:
 
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert len(warnings) == 1
+
+
+class TestSystemAudioCapture:
+    """SystemAudioCapture shares _ProcessCapture with AudioCapture; these cover the
+    system-audio specifics: byte-exact frames, nonzero exit, and the held-open
+    stdin that ends the helper on EOF (plan §3.1)."""
+
+    def test_exact_frame_contents(
+        self, fake_audiotap: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("FAKE_FRAME_COUNT", "3")
+        capture = SystemAudioCapture(str(fake_audiotap))
+        capture.start()
+        try:
+            frames = list(capture.frames())
+        finally:
+            capture.stop()
+
+        assert len(frames) == 3
+        for i, frame in enumerate(frames):
+            assert frame.dtype == np.float32
+            assert frame.shape == (FRAME_SAMPLES,)
+            np.testing.assert_array_equal(frame, _expected_frame(i))
+        assert capture.error is None
+        assert capture.running is False
+
+    def test_running_property_transitions(
+        self, fake_audiotap: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("FAKE_FRAME_COUNT", "1")
+        monkeypatch.setenv("FAKE_HANG_AFTER", "1")
+        capture = SystemAudioCapture(str(fake_audiotap))
+        assert capture.running is False
+        capture.start()
+        assert capture.running is True
+        capture.stop()
+        assert capture.running is False
+
+    def test_error_attribute_set_on_nonzero_exit(
+        self, fake_audiotap: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("FAKE_FRAME_COUNT", "1")
+        monkeypatch.setenv("FAKE_EXIT_CODE", "3")  # §3.1: tap/aggregate create-or-start failed
+        monkeypatch.setenv("FAKE_STDERR_TEXT", "audiotap: tap create failed\n")
+        capture = SystemAudioCapture(str(fake_audiotap))
+        capture.start()
+        list(capture.frames())
+        capture.stop()
+
+        assert capture.error is not None
+        assert "3" in capture.error
+        assert "tap create failed" in capture.error
+
+    def test_stdin_close_stops_helper_before_sigterm_escalation(
+        self, fake_audiotap: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The helper ignores SIGTERM and exits only on stdin EOF: stop() must
+        # close the held-open stdin so it exits 0 well before the 2 s
+        # SIGTERM->SIGKILL escalation would otherwise reap it. Proves both that
+        # stdin is held open and that closing it is the clean-teardown signal.
+        monkeypatch.setenv("FAKE_FRAME_COUNT", "1")
+        monkeypatch.setenv("FAKE_WATCH_STDIN", "1")
+        monkeypatch.setenv("FAKE_HANG_AFTER", "1")  # would hang 60 s absent stdin EOF
+        monkeypatch.setenv("FAKE_IGNORE_SIGTERM", "1")  # SIGTERM alone cannot stop it
+        capture = SystemAudioCapture(str(fake_audiotap))
+        capture.start()
+        frame_iter = capture.frames()
+        next(frame_iter)  # consume the frame so the fake reaches its hang point
+
+        start = time.monotonic()
+        capture.stop()
+        elapsed = time.monotonic() - start
+
+        assert elapsed < 2.0  # exited on stdin EOF, before the SIGTERM grace elapsed
+        assert capture.running is False
+        assert capture._process is not None
+        assert capture._process.poll() == 0  # clean EOF exit, not SIGKILL
+        assert capture._reader_thread is not None
+        assert capture._reader_thread.is_alive() is False

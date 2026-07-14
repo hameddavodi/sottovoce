@@ -29,8 +29,25 @@ from sottovoce.server.protocol import (
 ENCODE_CASES: list[tuple[str, str, dict[str, object]]] = [
     (
         "hello",
-        hello_event("1.0.0", True, "idle"),
-        {"type": "hello", "version": "1.0.0", "models_ready": True, "state": "idle"},
+        hello_event("1.0.0", True, "idle", True),
+        {
+            "type": "hello",
+            "version": "1.0.0",
+            "models_ready": True,
+            "state": "idle",
+            "system_audio": True,
+        },
+    ),
+    (
+        "hello_system_audio_false",
+        hello_event("1.0.0", False, "idle", False),
+        {
+            "type": "hello",
+            "version": "1.0.0",
+            "models_ready": False,
+            "state": "idle",
+            "system_audio": False,
+        },
     ),
     (
         "status_no_detail",
@@ -157,6 +174,16 @@ DECODE_CASES: list[tuple[str, str, object]] = [
         "start_device_index_zero",
         '{"type":"start","source":{"kind":"device","index":0}}',
         StartCmd(kind="device", index=0),
+    ),
+    (
+        "start_system",
+        '{"type":"start","source":{"kind":"system"}}',
+        StartCmd(kind="system", index=None),
+    ),
+    (
+        "start_system_ignores_stray_index",
+        '{"type":"start","source":{"kind":"system","index":2}}',
+        StartCmd(kind="system", index=None),
     ),
     ("stop", '{"type":"stop"}', StopCmd()),
     ("list_devices", '{"type":"list_devices"}', ListDevicesCmd()),

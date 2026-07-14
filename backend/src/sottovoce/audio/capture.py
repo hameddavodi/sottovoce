@@ -1,10 +1,15 @@
-"""ffmpeg-backed audio capture into fixed-size float32 frames (SPEC §4).
+"""Subprocess-backed audio capture into fixed-size float32 frames (SPEC §4, ADR-17).
 
-``AudioCapture`` spawns ``ffmpeg -f avfoundation`` piping raw f32le PCM to
-stdout, and drains it on a dedicated reader thread into fixed
+Both capture sources spawn a child process that pipes continuous raw f32le PCM
+(16 kHz, mono) to stdout, drained on a dedicated reader thread into fixed
 ``FRAME_SAMPLES``-sample numpy frames placed on a bounded queue. No exception
-escapes the reader thread; abnormal ffmpeg exit is reported via the
-``error`` attribute instead of raising.
+escapes the reader thread; abnormal child exit is reported via the ``error``
+attribute instead of raising. The shared machinery lives in ``_ProcessCapture``;
+subclasses only supply the argv:
+
+* ``AudioCapture`` — ``ffmpeg -f avfoundation`` (mic/device sources, SPEC §4).
+* ``SystemAudioCapture`` — the bundled ``sottovoce-audiotap`` helper, a byte-for-byte
+  drop-in for the ffmpeg stream (Core Audio process taps, ADR-17 / plan D2).
 """
 
 import contextlib
@@ -33,12 +38,18 @@ _STDERR_RING_MAX_LINES = 200  # ring buffer of most-recent stderr lines (drained
 _Frame = NDArray[np.float32]
 
 
-class AudioCapture:
-    """Captures 16 kHz mono float32 audio from an avfoundation device."""
+class _ProcessCapture:
+    """Shared subprocess capture machinery: spawn ``argv``, drain its stdout into
+    fixed 16 kHz mono float32 frames, surface abnormal exit via ``error``.
 
-    def __init__(self, ffmpeg: str, device_index: int) -> None:
-        self._ffmpeg = ffmpeg
-        self._device_index = device_index
+    Subclasses supply the argv (and whether to hold ``stdin`` open). ``name`` is
+    the human-readable process name used in error messages and thread names.
+    """
+
+    def __init__(self, argv: list[str], *, name: str, hold_stdin: bool = False) -> None:
+        self._argv = argv
+        self._name = name
+        self._hold_stdin = hold_stdin
         self._process: subprocess.Popen[bytes] | None = None
         self._reader_thread: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
@@ -50,54 +61,37 @@ class AudioCapture:
         self.error: str | None = None
 
     def start(self) -> None:
-        """Spawn ffmpeg and start the reader thread. No-op if already running."""
+        """Spawn the child and start the reader thread. No-op if already running."""
         if self._running:
             return
-        command = [
-            self._ffmpeg,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "avfoundation",
-            "-i",
-            f":{self._device_index}",
-            "-ar",
-            str(SAMPLE_RATE),
-            "-ac",
-            "1",
-            "-f",
-            "f32le",
-            "-fflags",
-            "flush_packets",
-            "-",
-        ]
         self.error = None
         self._stop_requested.clear()
         self._dropped_logged = False
         self._stderr_lines.clear()
         try:
             self._process = subprocess.Popen(
-                command,
+                self._argv,
+                stdin=subprocess.PIPE if self._hold_stdin else None,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 bufsize=0,
             )
         except OSError as exc:
-            self.error = f"failed to start ffmpeg: {exc}"
+            self.error = f"failed to start {self._name}: {exc}"
             logger.error(self.error)
             self._put(None)
             return
         self._running = True
         self._reader_thread = threading.Thread(
-            target=self._read_loop, name="AudioCapture-reader", daemon=True
+            target=self._read_loop, name=f"{self._name}-reader", daemon=True
         )
         self._reader_thread.start()
-        # Drain stderr continuously: a chatty avfoundation device can otherwise
-        # fill the ~64 KB pipe buffer mid-session, blocking ffmpeg's stderr write
-        # and stalling stdout (frozen capture). The ring buffer bounds memory.
+        # Drain stderr continuously: a chatty child (e.g. an avfoundation device)
+        # can otherwise fill the ~64 KB pipe buffer mid-session, blocking the
+        # child's stderr write and stalling stdout (frozen capture). The ring
+        # buffer bounds memory.
         self._stderr_thread = threading.Thread(
-            target=self._drain_stderr, name="AudioCapture-stderr", daemon=True
+            target=self._drain_stderr, name=f"{self._name}-stderr", daemon=True
         )
         self._stderr_thread.start()
 
@@ -110,8 +104,14 @@ class AudioCapture:
             yield frame
 
     def stop(self) -> None:
-        """Terminate ffmpeg (SIGTERM, SIGKILL after 2 s) and join the reader thread."""
+        """Terminate the child (SIGTERM, SIGKILL after 2 s) and join the reader thread.
+
+        Closes the held-open stdin (if any) first: for a child that treats EOF
+        as its teardown signal (``sottovoce-audiotap``) that alone usually ends
+        it, leaving SIGTERM as a backstop.
+        """
         self._stop_requested.set()
+        self._close_stdin()
         process = self._process
         if process is not None and process.poll() is None:
             process.terminate()
@@ -122,7 +122,7 @@ class AudioCapture:
                 try:
                     process.wait(timeout=_STOP_TIMEOUT_SECONDS)
                 except subprocess.TimeoutExpired:
-                    logger.error("ffmpeg process did not exit after SIGKILL")
+                    logger.error("%s process did not exit after SIGKILL", self._name)
         if self._reader_thread is not None:
             self._reader_thread.join(timeout=_STOP_TIMEOUT_SECONDS)
         if self._stderr_thread is not None:
@@ -156,10 +156,10 @@ class AudioCapture:
             self._finalize()
 
     def _drain_stderr(self) -> None:
-        """Continuously read ffmpeg's stderr into a bounded ring buffer.
+        """Continuously read the child's stderr into a bounded ring buffer.
 
         Runs on its own daemon thread for the process lifetime, ending at EOF
-        (ffmpeg exit). Reading line-by-line keeps the pipe drained so ffmpeg
+        (child exit). Reading line-by-line keeps the pipe drained so the child
         never blocks on a stderr write (which would stall stdout).
         """
         process = self._process
@@ -174,6 +174,10 @@ class AudioCapture:
     def _finalize(self) -> None:
         process = self._process
         if process is not None:
+            # Release the held-open stdin so a child treating EOF as teardown
+            # exits even when the pipeline reaches this via capture EOF (which
+            # does not call stop()); a no-op for the ffmpeg path (no stdin pipe).
+            self._close_stdin()
             if process.stdout is not None:
                 with contextlib.suppress(OSError):
                     process.stdout.close()
@@ -182,21 +186,20 @@ class AudioCapture:
             except subprocess.TimeoutExpired:
                 returncode = None
                 if not self._stop_requested.is_set():
-                    # Reader hit EOF/exception while ffmpeg is still alive and
-                    # stop was NOT requested: reclaim the mic/CPU instead of
-                    # walking away and leaking a live ffmpeg until daemon exit.
+                    # Reader hit EOF/exception while the child is still alive and
+                    # stop was NOT requested: reclaim the device/CPU instead of
+                    # walking away and leaking a live child until daemon exit.
                     self._terminate_process(process)
             if self._stderr_thread is not None:
                 self._stderr_thread.join(timeout=_STOP_TIMEOUT_SECONDS)
             if not self._stop_requested.is_set() and returncode not in (0, None):
                 stderr_tail = self._stderr_tail()
-                self.error = f"ffmpeg exited with code {returncode}: {stderr_tail}"
+                self.error = f"{self._name} exited with code {returncode}: {stderr_tail}"
                 logger.error("audio capture failed: %s", self.error)
         self._running = False
         self._put(None)
 
-    @staticmethod
-    def _terminate_process(process: "subprocess.Popen[bytes]") -> None:
+    def _terminate_process(self, process: "subprocess.Popen[bytes]") -> None:
         process.terminate()
         try:
             process.wait(timeout=_STOP_TIMEOUT_SECONDS)
@@ -205,7 +208,13 @@ class AudioCapture:
             try:
                 process.wait(timeout=_STOP_TIMEOUT_SECONDS)
             except subprocess.TimeoutExpired:
-                logger.error("ffmpeg process did not exit after SIGKILL")
+                logger.error("%s process did not exit after SIGKILL", self._name)
+
+    def _close_stdin(self) -> None:
+        process = self._process
+        if process is not None and process.stdin is not None:
+            with contextlib.suppress(OSError):
+                process.stdin.close()
 
     def _stderr_tail(self) -> str:
         return "".join(self._stderr_lines)[-_STDERR_TAIL_MAX_CHARS:]
@@ -224,3 +233,44 @@ class AudioCapture:
             self._dropped_logged = True
         with contextlib.suppress(queue.Full):
             self._frame_queue.put_nowait(item)
+
+
+class AudioCapture(_ProcessCapture):
+    """Captures 16 kHz mono float32 audio from an avfoundation device."""
+
+    def __init__(self, ffmpeg: str, device_index: int) -> None:
+        argv = [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "avfoundation",
+            "-i",
+            f":{device_index}",
+            "-ar",
+            str(SAMPLE_RATE),
+            "-ac",
+            "1",
+            "-f",
+            "f32le",
+            "-fflags",
+            "flush_packets",
+            "-",
+        ]
+        super().__init__(argv, name="ffmpeg")
+
+
+class SystemAudioCapture(_ProcessCapture):
+    """Captures 16 kHz mono float32 system audio via the ``sottovoce-audiotap`` helper.
+
+    A drop-in replacement for ``AudioCapture`` with an identical frame/queue/error
+    surface: the helper writes the same continuous raw f32le, 16 kHz, mono stream
+    to stdout (Core Audio process taps, ADR-17 / plan D2). ``stdin`` is a held-open
+    pipe the daemon never writes to; closing it (``stop()``/finalize) is the
+    helper's clean-teardown / parent-death signal — it exits on EOF, so SIGTERM is
+    usually only a backstop (plan §3.1).
+    """
+
+    def __init__(self, helper: str) -> None:
+        super().__init__([helper], name="sottovoce-audiotap", hold_stdin=True)

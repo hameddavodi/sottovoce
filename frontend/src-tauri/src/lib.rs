@@ -30,6 +30,7 @@ pub fn run() {
             commands::restart_backend,
             commands::microphone_status,
             commands::open_mic_settings,
+            commands::open_system_audio_settings,
         ])
         .setup(|app| {
             #[cfg(target_os = "macos")]

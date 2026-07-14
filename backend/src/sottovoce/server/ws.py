@@ -54,9 +54,9 @@ class SubtitleServer:
         self._port = port
         self._connections: set[ServerConnection] = set()
         self._server: Server | None = None
-        # (state, models_ready) — updated by set_snapshot(), read by
-        # send_state_snapshot() on every new connection. Defaults per SPEC.
-        self._snapshot: tuple[str, bool] = ("idle", False)
+        # (state, models_ready, system_audio) — updated by set_snapshot(), read
+        # by send_state_snapshot() on every new connection. Defaults per SPEC.
+        self._snapshot: tuple[str, bool, bool] = ("idle", False, False)
 
     async def start(self) -> int:
         """Bind on 127.0.0.1 (settings-provided port, 0 = ephemeral); return the bound port."""
@@ -84,18 +84,18 @@ class SubtitleServer:
         broadcast(self._connections, payload)
 
     async def send_state_snapshot(self, ws: ServerConnection) -> None:
-        """Send the current (state, models_ready) snapshot as a ``hello`` event."""
-        state, models_ready = self._snapshot
-        await ws.send(hello_event(VERSION, models_ready, state))
+        """Send the current (state, models_ready, system_audio) snapshot as ``hello``."""
+        state, models_ready, system_audio = self._snapshot
+        await ws.send(hello_event(VERSION, models_ready, state, system_audio))
 
-    def set_snapshot(self, state: str, models_ready: bool) -> None:
+    def set_snapshot(self, state: str, models_ready: bool, system_audio: bool) -> None:
         """Record the latest state for future ``send_state_snapshot`` calls.
 
         Called by the pipeline on every status change. A plain tuple
         reassignment is atomic under the GIL, so this is safe to call from a
         non-event-loop thread without a lock.
         """
-        self._snapshot = (state, models_ready)
+        self._snapshot = (state, models_ready, system_audio)
 
     async def _process_request(
         self, connection: ServerConnection, request: Request

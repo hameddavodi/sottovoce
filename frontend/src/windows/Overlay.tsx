@@ -255,6 +255,12 @@ export default function Overlay() {
         socket.send({ type: "start", source: { kind: "mic" } });
         return;
       }
+      if (sourceKind === "system") {
+        // Backend re-validates capability and returns `system_audio_unavailable`
+        // if the Mac can't do it (surfaced via the status-strip error path).
+        socket.send({ type: "start", source: { kind: "system" } });
+        return;
+      }
       // Device mode with no chosen device: sending `index: 0` would silently
       // capture an arbitrary device, so surface a visible error instead (the
       // backend would otherwise reject a bad index as bad_command).

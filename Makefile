@@ -13,7 +13,7 @@ VENV_PIP := $(VENV)/bin/pip
 
 GREP_PATHS := backend/src frontend/src frontend/src-tauri/src scripts
 
-.PHONY: setup fixture test lint sidecar build e2e dev grep-gate
+.PHONY: setup fixture test lint audiotap sidecar build e2e dev grep-gate
 
 ## setup: create/refresh the backend venv, install deps + assets, install
 ## frontend node_modules. Idempotent -- safe to re-run.
@@ -73,11 +73,42 @@ lint: backend/dist/sottovoce
 	cd frontend/src-tauri && cargo clippy --all-targets -- -D warnings
 	cd frontend/src-tauri && cargo fmt --check
 
+## audiotap: build the native system-audio capture helper (Core Audio process
+## tap, plan WP-B) with swiftc -> native/dist/sottovoce-audiotap, ad-hoc
+## signed (matches the app's signingIdentity "-"; ad-hoc is enough to exercise
+## the TCC prompt, though grants reset on rebuild -- see NOTARIZATION.md).
+## Requires the Command Line Tools (swiftc); guarded with an actionable error
+## so a machine without the toolchain fails clearly rather than cryptically.
+## Deployment target arm64-apple-macos14.4: the tap API's TCC category is 14.4+.
+audiotap:
+	@command -v swiftc >/dev/null 2>&1 || { \
+		echo "audiotap: swiftc not found -- install the Xcode Command Line Tools (xcode-select --install)" >&2; \
+		exit 1; \
+	}
+	mkdir -p native/dist
+	swiftc -O -target arm64-apple-macos14.4 \
+		-framework CoreAudio -framework AVFoundation -framework Foundation \
+		native/audiotap/main.swift \
+		native/audiotap/SystemAudioCapture.swift \
+		native/audiotap/AudioConverterSink.swift \
+		-o native/dist/sottovoce-audiotap
+	codesign --force --sign - native/dist/sottovoce-audiotap
+
 ## sidecar: PyInstaller onedir build -> backend/dist/sottovoce/sottovoce
-## (the exact path the committed launcher script expects, ADR-6).
-sidecar:
+## (the exact path the committed launcher script expects, ADR-6). Depends on
+## `audiotap` so sottovoce.spec's binaries guard always finds the freshly
+## built helper (WP-B) to bundle next to the daemon.
+sidecar: audiotap
 	$(VENV)/bin/pyinstaller backend/sottovoce.spec --noconfirm \
 		--distpath backend/dist --workpath backend/build
+	# PyInstaller 6.x routes `binaries` (dest ".") into the onedir's `_internal`
+	# contents directory, but find_audiotap() resolves the helper next to
+	# sys.executable -- i.e. the onedir ROOT beside the `sottovoce` launcher
+	# (frozen: Path(sys.executable).parent). Relocate it there so the
+	# sys.executable-relative contract holds in dev and in the bundled app
+	# (Contents/Resources/sidecar-dist/sottovoce/sottovoce-audiotap).
+	mv -f backend/dist/sottovoce/_internal/sottovoce-audiotap \
+		backend/dist/sottovoce/sottovoce-audiotap
 
 ## build: sidecar must exist before the Tauri bundler runs -- it validates
 ## bundle.resources' source path at build.rs time (see the

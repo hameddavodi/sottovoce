@@ -31,9 +31,10 @@ class ProtocolError(ValueError):
 
 @dataclass(frozen=True)
 class StartCmd:
-    """``{"type":"start","source":{"kind":"mic"}}`` or ``{"kind":"device","index":N}``."""
+    """``{"type":"start","source":{"kind":"mic"}}``, ``{"kind":"device","index":N}``,
+    or ``{"kind":"system"}`` (ADR-17; ``index`` is always None for mic/system)."""
 
-    kind: Literal["mic", "device"]
+    kind: Literal["mic", "device", "system"]
     index: int | None
 
 
@@ -114,12 +115,16 @@ def _decode_start(data: dict[str, Any]) -> StartCmd:
     kind = source.get("kind")
     if kind == "mic":
         return StartCmd(kind="mic", index=None)
+    if kind == "system":
+        # ADR-17: system-audio capture takes no index; a stray one is ignored,
+        # consistent with the module's lenient dict reads.
+        return StartCmd(kind="system", index=None)
     if kind == "device":
         index = source.get("index")
         if type(index) is not int or index < 0:
             raise ProtocolError("'device' source requires a non-negative integer 'index'")
         return StartCmd(kind="device", index=index)
-    raise ProtocolError(f"'source.kind' must be 'mic' or 'device', got {kind!r}")
+    raise ProtocolError(f"'source.kind' must be 'mic', 'device', or 'system', got {kind!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -160,9 +165,19 @@ def encode_event(event: Subtitle | MemoryStatus | list[AudioDevice]) -> str:
     return json.dumps(payload, separators=_SEPARATORS)
 
 
-def hello_event(version: str, models_ready: bool, state: str) -> str:
-    """``{"type":"hello","version":...,"models_ready":...,"state":...}``."""
-    payload = {"type": "hello", "version": version, "models_ready": models_ready, "state": state}
+def hello_event(version: str, models_ready: bool, state: str, system_audio: bool) -> str:
+    """``{"type":"hello","version":...,"models_ready":...,"state":...,"system_audio":...}``.
+
+    ``system_audio`` (ADR-17, plan §3.2) is a required capability flag: macOS >= 14.4
+    with the bundled ``sottovoce-audiotap`` helper resolvable.
+    """
+    payload = {
+        "type": "hello",
+        "version": version,
+        "models_ready": models_ready,
+        "state": state,
+        "system_audio": system_audio,
+    }
     return json.dumps(payload, separators=_SEPARATORS)
 
 

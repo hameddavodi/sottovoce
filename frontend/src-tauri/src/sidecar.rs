@@ -253,10 +253,8 @@ fn attempt_spawn(app: AppHandle, attempt: Arc<AtomicU32>) {
                             // for it is in flight) -- this event must neither
                             // clear that replacement nor restart again.
                             let superseded = generation != current_generation(&app_task);
-                            match decide_termination_action(
-                                superseded,
-                                is_shutting_down(&app_task),
-                            ) {
+                            match decide_termination_action(superseded, is_shutting_down(&app_task))
+                            {
                                 TerminationAction::Ignore => {}
                                 TerminationAction::ClearOnly => {
                                     clear_backend_state(&app_task);
@@ -363,11 +361,11 @@ fn schedule_restart(app: AppHandle, attempt: Arc<AtomicU32>) {
         return;
     }
     let delay = Duration::from_secs(1u64 << (next_attempt - 1)); // 1,2,4,8,16s
-    // Capture the generation this backoff belongs to. If anything else spawns a
-    // backend before the timer fires -- a manual `restart_backend` during the
-    // backoff window (even while `child` is None), or another attempt -- the
-    // generation moves and this timer aborts rather than spawning a duplicate,
-    // untracked daemon.
+                                                                 // Capture the generation this backoff belongs to. If anything else spawns a
+                                                                 // backend before the timer fires -- a manual `restart_backend` during the
+                                                                 // backoff window (even while `child` is None), or another attempt -- the
+                                                                 // generation moves and this timer aborts rather than spawning a duplicate,
+                                                                 // untracked daemon.
     let generation = current_generation(&app);
     std::thread::spawn(move || {
         std::thread::sleep(delay);
@@ -525,7 +523,9 @@ mod tests {
             "/Applications/SottoVoce.app/Contents/MacOS/sottovoce"
         ));
         // Unrelated processes with the path merely mentioned elsewhere.
-        assert!(!ps_output_is_our_daemon("/usr/bin/tail -f /var/log/system.log"));
+        assert!(!ps_output_is_our_daemon(
+            "/usr/bin/tail -f /var/log/system.log"
+        ));
         assert!(!ps_output_is_our_daemon("/opt/homebrew/bin/brew list"));
         assert!(!ps_output_is_our_daemon(""));
     }

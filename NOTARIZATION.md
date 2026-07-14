@@ -73,7 +73,8 @@ Produces `$APP` and a `.dmg` under
 The PyInstaller onedir tree (`Contents/Resources/sidecar-dist/sottovoce/`)
 contains dozens of `.dylib`/`.so` files (mlx's Metal kernels, onnxruntime's
 native extension, tokenizers' Rust extension, the `sottovoce` executable
-itself) plus the thin shell-launcher binary Tauri installed from
+itself, the `sottovoce-audiotap` system-audio capture helper) plus the thin
+shell-launcher binary Tauri installed from
 `externalBin` (`Contents/MacOS/sottovoce-daemon-aarch64-apple-darwin`-derived
 entry). None of these get hardened runtime or a timestamp from the Tauri
 bundler — sign them explicitly, innermost first:
@@ -90,6 +91,16 @@ find "$APP/Contents" -type f \( -name "*.dylib" -o -name "*.so" \) -print0 \
 codesign --force --timestamp --options runtime \
   --sign "$IDENTITY" \
   "$APP/Contents/Resources/sidecar-dist/sottovoce/sottovoce"
+
+# The native system-audio capture helper (Core Audio process tap) bundled
+# alongside the daemon in the same onedir tree (sottovoce.spec `binaries`
+# entry). Same gap as the daemon: Tauri doesn't apply hardened runtime + a
+# timestamp to this nested resource, so re-sign it explicitly. NB: the TCC
+# system-audio grant is keyed off this signing identity -- a stable Developer
+# ID here is also what keeps the grant from resetting on every rebuild.
+codesign --force --timestamp --options runtime \
+  --sign "$IDENTITY" \
+  "$APP/Contents/Resources/sidecar-dist/sottovoce/sottovoce-audiotap"
 
 # The externalBin shell-launcher binary (invoked by Tauri as "sottovoce-daemon").
 codesign --force --timestamp --options runtime \

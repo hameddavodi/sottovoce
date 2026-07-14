@@ -90,9 +90,11 @@ from numpy.typing import NDArray
 
 from sottovoce.asr.dedup import dedup_overlap
 from sottovoce.asr.engine import ASREngine, ASRResult
-from sottovoce.audio.capture import AudioCapture
+from sottovoce.audio.capture import AudioCapture, SystemAudioCapture
+from sottovoce.audio.devices import find_audiotap as _default_find_audiotap
 from sottovoce.audio.devices import find_ffmpeg as _default_find_ffmpeg
 from sottovoce.audio.devices import list_audio_devices as _default_list_audio_devices
+from sottovoce.audio.devices import system_audio_supported as _default_system_audio_supported
 from sottovoce.config import (
     CONTEXT_SEGMENTS_DEGRADED,
     FRAME_SAMPLES,
@@ -198,7 +200,7 @@ class ServerProtocol(Protocol):
     async def start(self) -> int: ...
     async def stop(self) -> None: ...
     async def broadcast_json(self, payload: str) -> None: ...
-    def set_snapshot(self, state: str, models_ready: bool) -> None: ...
+    def set_snapshot(self, state: str, models_ready: bool, system_audio: bool) -> None: ...
 
 
 class ModelManagerProtocol(Protocol):
@@ -352,6 +354,7 @@ class Pipeline:
             _default_server_factory
         ),
         capture_factory: Callable[[str, int], CaptureProtocol] = AudioCapture,
+        system_capture_factory: Callable[[str], CaptureProtocol] = SystemAudioCapture,
         asr_factory: Callable[[str], ASREngineProtocol] = ASREngine,
         llm_factory: Callable[[str, str], LLMEngineProtocol] = LLMEngine,
         vad_factory: Callable[[Path], VADProtocol] = SileroVAD,
@@ -362,6 +365,8 @@ class Pipeline:
             _default_file_capture_factory
         ),
         find_ffmpeg_fn: Callable[[], str | None] = _default_find_ffmpeg,
+        find_audiotap_fn: Callable[[], str | None] = _default_find_audiotap,
+        system_audio_supported_fn: Callable[[], bool] = _default_system_audio_supported,
         list_audio_devices_fn: Callable[[str], list[AudioDevice]] = (
             _default_list_audio_devices
         ),
@@ -374,12 +379,15 @@ class Pipeline:
         self._wav_file_paced = wav_file_paced
 
         self._capture_factory = capture_factory
+        self._system_capture_factory = system_capture_factory
         self._asr_factory = asr_factory
         self._llm_factory = llm_factory
         self._vad_factory = vad_factory
         self._segmenter_factory = segmenter_factory
         self._file_capture_factory = file_capture_factory
         self._find_ffmpeg = find_ffmpeg_fn
+        self._find_audiotap = find_audiotap_fn
+        self._system_audio_supported = system_audio_supported_fn
         self._list_audio_devices = list_audio_devices_fn
         self._rss_mb_fn = rss_mb_fn
         self._clock_fn = clock_fn
@@ -467,7 +475,9 @@ class Pipeline:
         )
         self._inference_thread.start()
         port = await self._server.start()
-        self._server.set_snapshot(self._state, self._manager.all_ready())
+        self._server.set_snapshot(
+            self._state, self._manager.all_ready(), self._system_audio_supported()
+        )
         self._memory_task = asyncio.create_task(self._memory_guard_loop())
         if self._wav_file is not None:
             self._wav_task = asyncio.create_task(self._auto_start_wav_file())
@@ -536,6 +546,25 @@ class Pipeline:
                 return
             if not self._manager.all_ready():
                 await self._broadcast(error_event("internal", "models not ready"))
+                return
+            if cmd.kind == "system":
+                # ADR-17: native system audio skips ffmpeg entirely; gate on
+                # macOS >= 14.4 + helper presence *before* loading_models so a
+                # gating failure leaves the state machine idle.
+                if not self._system_audio_supported():
+                    await self._broadcast(
+                        error_event(
+                            "system_audio_unavailable",
+                            "System-audio capture needs macOS 14.4+ and the bundled "
+                            "sottovoce-audiotap helper",
+                        )
+                    )
+                    return
+                if not await self._ensure_engines_ready():
+                    return  # _ensure_engines_ready already broadcast an error event
+                helper = self._find_audiotap()
+                assert helper is not None  # guaranteed by _system_audio_supported()
+                await self._start_session(self._system_capture_factory(helper))
                 return
             ffmpeg = self._find_ffmpeg()
             if ffmpeg is None:
@@ -775,7 +804,9 @@ class Pipeline:
 
     async def _set_state(self, state: str) -> None:
         self._state = state
-        self._server.set_snapshot(state, self._manager.all_ready())
+        self._server.set_snapshot(
+            state, self._manager.all_ready(), self._system_audio_supported()
+        )
         await self._broadcast(status_event(state))
 
     async def _broadcast(self, payload: str) -> None:

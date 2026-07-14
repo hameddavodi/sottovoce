@@ -115,6 +115,21 @@ if not _MLX_METALLIB.is_file():  # pragma: no cover - packaging-time guard
     raise SystemExit(f"mlx.metallib not found at {_MLX_METALLIB}; cannot build a working sidecar")
 datas.append((str(_MLX_METALLIB), "."))
 
+# Native system-audio capture helper (Core Audio process tap, plan WP-B). Built
+# by `make audiotap` (swiftc) into native/dist/sottovoce-audiotap and bundled at
+# the onedir root ("."), next to the daemon, so SystemAudioCapture resolves it
+# beside sys.executable (the same env -> default-path -> PATH pattern as ADR-6).
+# `make sidecar` depends on `audiotap`, so a clean build always produces it
+# first; the loud guard (mirroring the metallib guard above) turns a missing
+# helper into an actionable failure instead of a silently helper-less bundle.
+_AUDIOTAP = SPEC_DIR.parent / "native" / "dist" / "sottovoce-audiotap"
+if not _AUDIOTAP.is_file():  # pragma: no cover - packaging-time guard
+    raise SystemExit(
+        f"sottovoce-audiotap not found at {_AUDIOTAP}; run `make audiotap` first "
+        "(or `make sidecar`, which depends on it)"
+    )
+binaries.append((str(_AUDIOTAP), "."))
+
 a = Analysis(
     [str(ENTRY_SCRIPT)],
     pathex=[str(SRC_ROOT)],

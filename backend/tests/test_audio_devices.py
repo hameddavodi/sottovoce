@@ -136,6 +136,85 @@ class TestFindFfmpeg:
         assert devices.find_ffmpeg() == str(env_fake)
 
 
+class TestFindAudiotap:
+    def test_env_var_used_when_executable(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake = _make_executable(tmp_path, "custom_audiotap")
+        monkeypatch.setenv("SOTTOVOCE_AUDIOTAP", str(fake))
+        assert devices.find_audiotap() == str(fake)
+
+    def test_env_var_ignored_when_not_executable(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        missing = str(tmp_path / "does-not-exist")
+        monkeypatch.setenv("SOTTOVOCE_AUDIOTAP", missing)
+        monkeypatch.setattr(devices.sys, "executable", str(tmp_path / "python"))
+        monkeypatch.setattr(devices.shutil, "which", lambda _name: None)
+        assert devices.find_audiotap() is None
+
+    def test_falls_back_to_bundled_path_next_to_executable(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        bundled = _make_executable(tmp_path, "sottovoce-audiotap")
+        monkeypatch.delenv("SOTTOVOCE_AUDIOTAP", raising=False)
+        monkeypatch.setattr(devices.sys, "executable", str(tmp_path / "python"))
+        assert devices.find_audiotap() == str(bundled)
+
+    def test_falls_back_to_path_lookup(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("SOTTOVOCE_AUDIOTAP", raising=False)
+        monkeypatch.setattr(devices.sys, "executable", str(tmp_path / "python"))
+        monkeypatch.setattr(
+            devices.shutil, "which", lambda _name: "/usr/local/bin/sottovoce-audiotap"
+        )
+        assert devices.find_audiotap() == "/usr/local/bin/sottovoce-audiotap"
+
+    def test_returns_none_when_nothing_resolves(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("SOTTOVOCE_AUDIOTAP", raising=False)
+        monkeypatch.setattr(devices.sys, "executable", str(tmp_path / "python"))
+        monkeypatch.setattr(devices.shutil, "which", lambda _name: None)
+        assert devices.find_audiotap() is None
+
+    def test_env_var_takes_precedence_over_bundled(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        env_fake = _make_executable(tmp_path, "env_audiotap")
+        _make_executable(tmp_path, "sottovoce-audiotap")  # a bundled candidate exists too
+        monkeypatch.setenv("SOTTOVOCE_AUDIOTAP", str(env_fake))
+        monkeypatch.setattr(devices.sys, "executable", str(tmp_path / "python"))
+        assert devices.find_audiotap() == str(env_fake)
+
+
+class TestSystemAudioSupported:
+    @pytest.mark.parametrize(
+        ("release", "helper", "expected"),
+        [
+            ("14.4", "/x/sottovoce-audiotap", True),
+            ("14.4.1", "/x/sottovoce-audiotap", True),
+            ("14.5", "/x/sottovoce-audiotap", True),
+            ("15.0", "/x/sottovoce-audiotap", True),
+            ("14.3", "/x/sottovoce-audiotap", False),  # macOS too old
+            ("14.0", "/x/sottovoce-audiotap", False),
+            ("14", "/x/sottovoce-audiotap", False),  # 14.0 < 14.4
+            ("13.6", "/x/sottovoce-audiotap", False),
+            ("", "/x/sottovoce-audiotap", False),  # non-macOS host
+            ("14.4", None, False),  # helper unresolvable
+        ],
+    )
+    def test_gating_on_version_and_helper(
+        self, release: str, helper: str | None, expected: bool
+    ) -> None:
+        result = devices.system_audio_supported(
+            mac_release=lambda: release,
+            find_audiotap_fn=lambda: helper,
+        )
+        assert result is expected
+
+
 class TestListAudioDevices:
     def test_nonzero_exit_with_audio_section_is_treated_as_success(
         self, monkeypatch: pytest.MonkeyPatch

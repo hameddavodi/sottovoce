@@ -158,6 +158,38 @@ ffmpeg 8 (avfoundation).
   alternating repos per call reloads weights every time; shipping this needs the
   lower-level decode API (bypassing `ModelHolder`) and its own validation cycle.
 
+- **ADR-17 Native system audio (Core Audio process taps)** (web-verified 2026-07-14):
+  a new capture source `"system"` records everything the Mac plays with no virtual
+  driver, via a standalone unbundled Swift helper `sottovoce-audiotap` (arm64 CLI,
+  ad-hoc signed, shipped *inside* the PyInstaller onedir next to the daemon). The
+  helper builds a global mono mixdown `CATapDescription` → private aggregate device
+  (a real default-output device as the main sub-device for clocking — a tap-only
+  aggregate yields zero samples — plus the tap in its sub-tap list with drift
+  compensation and auto-start) → raw IOProc on a non-nil dispatch queue → a single
+  persistent streaming `AVAudioConverter` to 16 kHz mono Float32, writing the exact
+  continuous f32le stream ffmpeg does. It is therefore a byte-for-byte drop-in for
+  `AudioCapture`: `SystemAudioCapture` only supplies the argv (both share the same
+  subprocess/reader/stderr-ring machinery). Teardown order is fixed —
+  `AudioDeviceStop → DestroyIOProcID → DestroyAggregateDevice → DestroyProcessTap`;
+  a default-output-device change triggers a full tap+aggregate rebuild (partial
+  rebuilds are unreliable). **Gate: macOS 14.4+.** The tap API family is 14.2+, but
+  the dedicated "System Audio Recording Only" TCC category and correct prompt
+  attribution are 14.4-only, so 14.4 is the deployable floor. TCC facts: the usage
+  key is `NSAudioCaptureUsageDescription` (its own category, separate from the
+  microphone), which must live in `SottoVoce.app`'s Info.plist; there is **no public
+  API to pre-request or even check** this grant, so the prompt fires on first
+  tap-recording start and attributes to the app-bundle ancestor — the same
+  grandchild-inheritance chain the mic grant already uses for ffmpeg (no
+  `permissions.rs` change). Denial is silent (a denied tap may deliver zeros rather
+  than error), so the helper runs a 10 s all-zero silence watchdog (one stderr
+  warning, never exits on silence) and exits non-zero only where an OSStatus
+  surfaces. The daemon owns capability detection — `system_audio_supported()` = macOS
+  ≥ 14.4 AND the helper resolvable — and reports it in `hello.system_audio`; the UI
+  picker is disabled otherwise (the daemon re-validates on every `start`). BlackHole
+  (ADR-10) is demoted to the documented fallback for macOS 14.0–14.3 only. Ad-hoc
+  signing loses the TCC grant on every rebuild (dev-only annoyance, invisible to end
+  users of a given build) — identical to the mic grant today.
+
 ---
 
 ## 3. Repository layout (authoritative file tree)
@@ -318,6 +350,11 @@ class MemoryStatus: rss_mb: int; level: Literal["ok", "degraded_context", "degra
 
 ```python
 def find_ffmpeg() -> str | None                       # ADR-9 resolution order
+def find_audiotap() -> str | None                     # ADR-17: $SOTTOVOCE_AUDIOTAP ->
+                                                      # Path(sys.executable).parent/"sottovoce-audiotap"
+                                                      # -> shutil.which (mirrors find_ffmpeg)
+def system_audio_supported() -> bool                  # ADR-17: macOS >= 14.4 AND find_audiotap()
+                                                      # resolvable; version/helper injectable for tests
 def list_audio_devices(ffmpeg: str) -> list[AudioDevice]
 def parse_device_listing(stderr_text: str) -> list[AudioDevice]   # pure, unit-tested
 ```
@@ -344,6 +381,35 @@ class AudioCapture:
 Errors (ffmpeg dies, stdout EOF) surface by ending the iterator and setting an
 `error: str | None` attribute — the pipeline converts that into an `error` event.
 No exceptions may escape the reader thread.
+
+```python
+class SystemAudioCapture:                             # ADR-17 native system audio
+    def __init__(self, helper: str) -> None           # spawn the sottovoce-audiotap helper with
+                                                      # stdin=PIPE held open (closed in stop()
+                                                      # before SIGTERM so the helper exits on EOF)
+    # start()/frames()/stop()/running/error: identical surface to AudioCapture (drop-in
+    # replacement); both derive from a shared private _ProcessCapture base parametrized by argv.
+```
+
+System-audio helper CLI (`sottovoce-audiotap`, ADR-17 — WP-B builds it; contract exact):
+
+- Invocation: `sottovoce-audiotap` (stream mode, no args) | `sottovoce-audiotap --probe`.
+- stdout: continuous raw PCM, **f32le, 16 000 Hz, mono**, no header/framing; write+flush per
+  converted chunk (≤ 100 ms cadence). Nothing else ever goes to stdout.
+- stderr: human-readable one-line diagnostics, prefix `audiotap: `. Parent must drain
+  (capture.py already does).
+- stdin: helper reads stdin on a background thread; **EOF → clean teardown → exit 0**
+  (parent-death safety). Daemon spawns it with `stdin=PIPE` held open, never written.
+- Signals: SIGTERM/SIGINT → clean teardown (ADR-17 order) → exit 0.
+- Exit codes: `0` clean stop · `2` OS < 14.4 · `3` tap/aggregate create-or-start failed
+  (includes permission denial where it surfaces as an OSStatus error) · `4` converter/format
+  setup failed. Any nonzero at runtime → daemon broadcasts `capture_failed` with stderr tail
+  (same as the ffmpeg path).
+- Silence watchdog: ≥ 10 s of all-zero output → ONE stderr warning
+  (`audiotap: no system audio flowing — check System Audio Recording permission`); never exits
+  on silence (real silence is legitimate).
+- `--probe`: create tap + aggregate, start IO, wait for first IO callback (≤ 5 s), teardown,
+  exit 0; failure → exit 3 with stderr reason.
 
 `vad/silero.py` (WP2):
 
@@ -526,7 +592,7 @@ class ModelManager:
 def encode_event(event: ...) -> str                 # → compact JSON (see §5); every event dataclass
                                                     # from events.py plus dict-based ad-hoc events
 def decode_command(raw: str | bytes) -> Command      # dataclass union; raises ProtocolError on junk
-@dataclass(frozen=True) class StartCmd: kind: Literal["mic","device"]; index: int | None
+@dataclass(frozen=True) class StartCmd: kind: Literal["mic","device","system"]; index: int | None  # ADR-17
 @dataclass(frozen=True) class StopCmd: ...
 @dataclass(frozen=True) class ListDevicesCmd: ...
 @dataclass(frozen=True) class DownloadModelsCmd: ...
@@ -561,7 +627,12 @@ has any English (the first translate per seq always completes). Consecutive
 force-cut continuation: apply `dedup_overlap` between the
 previous final text and the new raw text of the continuation segment. Memory task
 every 5 s applies ADR-13 via `LLMEngine.set_context_limit` / `switch_to_fallback`
-and broadcasts `memory` events.
+and broadcasts `memory` events. Source `kind:"system"` (ADR-17) skips ffmpeg
+entirely: it gates on `system_audio_supported()` (else `error`
+`code="system_audio_unavailable"`, state stays idle) then drives a
+`SystemAudioCapture(find_audiotap())` through the same session path as mic/device.
+`system_capture_factory` / `find_audiotap_fn` / `system_audio_supported_fn` are
+injected (production defaults from `audio/*`), like the ffmpeg equivalents.
 
 File source for E2E (WP9): `cli.py` gains `--wav-file PATH` (debug/smoke flag) —
 pipeline then uses `FileCapture` (same `frames()`/`start()`/`stop()`/`error`
@@ -584,13 +655,13 @@ then serves until SIGTERM/SIGINT → graceful shutdown (stop capture, drain, clo
 Server → client (JSON text frames):
 
 ```json
-{"type":"hello","version":"1.0.0","models_ready":true,"state":"idle"}
+{"type":"hello","version":"1.0.0","models_ready":true,"state":"idle","system_audio":true}
 {"type":"status","state":"idle|downloading|loading_models|running|stopped|error","detail":"optional str"}
 {"type":"download_progress","model":"llm","pct":42.1,"bytes_done":1,"bytes_total":2}
 {"type":"devices","devices":[{"index":0,"name":"MacBook Pro Microphone"}]}
 {"type":"subtitle","seq":7,"tier":"raw","it":"...","en":"...","t_start":12.3,"t_end":14.8,"speaker_energy":0.42}
 {"type":"memory","rss_mb":7900,"level":"ok"}
-{"type":"error","code":"ffmpeg_missing|capture_failed|bad_command|model_download_failed|internal","message":"..."}
+{"type":"error","code":"ffmpeg_missing|capture_failed|bad_command|model_download_failed|system_audio_unavailable|internal","message":"..."}
 {"type":"pong"}
 ```
 
@@ -599,6 +670,7 @@ Client → server:
 ```json
 {"type":"start","source":{"kind":"mic"}}
 {"type":"start","source":{"kind":"device","index":2}}
+{"type":"start","source":{"kind":"system"}}
 {"type":"stop"}
 {"type":"list_devices"}
 {"type":"download_models"}
@@ -607,6 +679,9 @@ Client → server:
 ```
 
 Rules: `mic` = first device whose name matches `(?i)microphone` else index 0.
+`system` (ADR-17) = native Core Audio system-audio capture, no `index`; the daemon
+gates it on `hello.system_audio` (macOS ≥ 14.4 + helper) and re-validates on `start`,
+emitting `error` `code="system_audio_unavailable"` when unavailable.
 Subtitle `tier:"raw"` may repeat for one `seq` with growing text; the first raw
 for a partial may carry `en:""` (or the previous partial's `en`) and is then
 re-sent with fresh English (ADR-16 split raw). `tier:"refined"`
@@ -645,6 +720,8 @@ arrives at most once per seq and is terminal. UI keys rendering by `seq`.
       // stream stdout/stderr lines as app.emit("blackhole-install-output", line);
       // emit("blackhole-install-done", success: bool)
   fn restart_backend(app, state) -> Result<(), String>
+  fn open_system_audio_settings(app) -> Result<(), String>  // ADR-17: /usr/bin/open the
+      // Screen & System Audio Recording pane (no payload); mirrors open_mic_settings
   ```
   Glossary path in Rust: `dirs::home_dir()/Library/Application Support/SottoVoce/glossary.json`
   — must byte-match the backend's path.
@@ -663,7 +740,10 @@ arrives at most once per seq and is terminal. UI keys rendering by `seq`.
   `dialog:default`, `fs` scoped to `$APPDATA` and `$HOME/Library/Application Support/SottoVoce`,
   `store:default`.
 - `Info.plist`: `NSMicrophoneUsageDescription` = "SottoVoce captures meeting audio to
-  generate live subtitles. Audio never leaves this Mac."
+  generate live subtitles. Audio never leaves this Mac." plus (ADR-17)
+  `NSAudioCaptureUsageDescription` = "SottoVoce captures the audio this Mac plays to
+  generate live subtitles. Audio never leaves this Mac." (its own TCC category; lands
+  in `SottoVoce.app` = the responsible process for the helper grandchild).
 - Launcher script `binaries/sottovoce-aarch64-apple-darwin` (committed, `chmod +x`):
   resolve script dir; if `../Resources/sidecar-dist/sottovoce/sottovoce` exists →
   `exec` it; else `exec "$DIR/../../../backend/dist/sottovoce/sottovoce"` (dev).
@@ -704,15 +784,24 @@ arrives at most once per seq and is terminal. UI keys rendering by `seq`.
   `session-transcript.json` so the main window can export).
 - `lib/settings.ts` (WP8): plugin-store `settings.json`, schema:
   `{ fontSize: number (14–48, default 24), dual: boolean (false), theme: "auto"|"light"|"dark",
-  clickThrough: boolean (false), sourceKind: "mic"|"device", deviceIndex: number|null }`
+  clickThrough: boolean (false), sourceKind: "mic"|"device"|"system", deviceIndex: number|null }`
   with `get()/set()` typed helpers + change notification via tauri `emit("settings-changed")`.
+  (ADR-17: `sourceKind` default stays `"mic"`; `deviceIndex` stays `null` unless
+  `sourceKind === "device"`; unknown persisted values normalize to `"mic"`.)
 - `Main.tsx` (WP10): tabs Onboarding (auto-shown until models ready + audio OK),
   Settings, Glossary, Export. Onboarding: model download progress (per-model bars
   from `download_progress`), mic-permission explainer, BlackHole wizard
   (detect via `devices` list containing `(?i)blackhole`; install button streaming
   `blackhole-install-output`; Multi-Output Device step-by-step with screenshots-free
   numbered instructions from ADR-10). Settings: sliders/toggles → settings.ts +
-  `set_click_through`. GlossaryEditor: table CRUD → `save_glossary` → Main sends WS
+  `set_click_through`. (ADR-17: `Main` reads `hello.system_audio` into state and
+  passes `systemAudioOk` to Settings + Onboarding as props. Settings source picker
+  adds "System audio (macOS 14.4+)", rendered but `disabled` with a hint when
+  `!systemAudioOk`; a persisted `sourceKind==="system"` while unsupported shows an
+  inline warning. Onboarding leads with System audio on 14.4+ — a one-time "System
+  Audio Recording" prompt fires on first Start, with an "Open settings" button →
+  `invoke("open_system_audio_settings")` — and demotes the BlackHole wizard under a
+  collapsed "Fallback for macOS 14.0–14.3 (BlackHole)" section, internals untouched.) GlossaryEditor: table CRUD → `save_glossary` → Main sends WS
   `reload_glossary` on its own socket (amended ruling — no overlay relay). Export: `.txt` (plain lines with `[mm:ss]`) and
   `.srt` (`lib/srt.ts`: `toSrt(subs: Subtitle[]): string`, `toTxt(...)`—
   sequential numbering, `HH:MM:SS,mmm` from `t_start/t_end`) → `export_transcript`.
