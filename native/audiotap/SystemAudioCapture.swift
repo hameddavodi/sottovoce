@@ -135,7 +135,16 @@ final class SystemAudioCapture {
     // MARK: - Probe mode
 
     /// Build the graph, wait up to 5 s for the first IO callback, tear down.
-    /// Returns 0 on a confirmed cycle, 3 on any failure (plan §3.1 --probe).
+    ///
+    /// Field finding (macOS 26, reproducible): tap-fed aggregates are
+    /// DEMAND-CLOCKED — coreaudiod runs IO cycles only while some process is
+    /// actually rendering audio to the output device. On a silent Mac a
+    /// perfectly healthy, fully permitted tap gets ZERO callbacks, so "no
+    /// callback" cannot distinguish broken/denied from merely-silent (the same
+    /// ambiguity plan risk #2 already accepts for the watchdog). Probe verdict
+    /// therefore keys off graph construction: create+start succeeded → exit 0
+    /// (with a stderr note when no cycle was observed); create/start failure →
+    /// exit 3. A callback within 5 s upgrades the pass to a confirmed cycle.
     func runProbe() -> Int32 {
         do {
             try controlQueue.sync { try buildGraph() }
@@ -153,8 +162,10 @@ final class SystemAudioCapture {
         controlQueue.sync { teardownGraph() }
 
         if result == .timedOut {
-            logErr("no IO callback within 5s — tap produced no audio cycle")
-            return ExitCode.tapSetupFailed.rawValue
+            logErr("probe ok: tap+aggregate started, but no IO cycle in 5s — "
+                + "the system is silent (taps only clock while audio plays) or permission is missing")
+        } else {
+            logErr("probe ok: tap+aggregate started, IO cycle confirmed")
         }
         return ExitCode.clean.rawValue
     }
@@ -239,6 +250,13 @@ final class SystemAudioCapture {
             }
             newSink.onBrokenPipe = { [weak self] in
                 self?.requestShutdown(exitCode: ExitCode.clean.rawValue)
+            }
+            if !probeMode {
+                // Timer-driven so it fires even when a silent system delivers
+                // no IO callbacks at all (demand-clocked taps — see the sink's
+                // module docs). Scheduled on ioQueue: same queue as process(),
+                // so the watchdog state needs no locking.
+                newSink.startWatchdog(on: ioQueue)
             }
             sink = newSink
 

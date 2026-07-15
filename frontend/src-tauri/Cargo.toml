@@ -4,7 +4,7 @@
 # produced main binary is still named "sottovoce" via `mainBinaryName` in
 # tauri.conf.json; productName/identifier are unaffected.
 name = "sottovoce-app"
-version = "1.1.0"
+version = "1.1.1"
 description = "Live Italian-to-English meeting subtitles, 100% on-device (Apple Silicon / MLX)"
 authors = ["SottoVoce"]
 edition = "2021"

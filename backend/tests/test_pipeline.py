@@ -1743,7 +1743,8 @@ async def test_file_capture_rejects_wrong_format(tmp_path: Path) -> None:
 async def test_file_capture_eof_gets_the_same_drain_as_stop(tmp_path: Path) -> None:
     """The wav-file auto-start path funnels through the same
     _frame_pump_loop -> _handle_capture_ended code as AudioCapture, so EOF
-    must drain an in-flight REFINE job before broadcasting stopped too."""
+    broadcasts stopped immediately and still delivers the in-flight REFINE
+    afterwards (trailing refined; v1.1.1 stop-drain reorder)."""
     wav_path = tmp_path / "fixture.wav"
     _write_tiny_wav(wav_path, seconds=2.0)
 
@@ -1770,13 +1771,18 @@ async def test_file_capture_eof_gets_the_same_drain_as_stop(tmp_path: Path) -> N
 
     # the file reaches EOF (paced=False -> near-instant) while the refine
     # triggered mid-file is still gated/blocked "in flight" on the inference
-    # thread -- status must not reach stopped yet
+    # thread -- stopped broadcasts immediately anyway (capture is dead; the
+    # drain no longer holds the state transition hostage)
     assert started.wait(timeout=2.0)
-    await asyncio.sleep(0.05)
-    assert harness.server.events_of_type("status")[-1]["state"] != "stopped"
+    await _wait_until(lambda: harness.server.events_of_type("status")[-1]["state"] == "stopped")
+    assert not any(
+        e["tier"] == "refined" for e in harness.server.events_of_type("subtitle")
+    )
 
     gate.set()
-    await _wait_until(lambda: harness.server.events_of_type("status")[-1]["state"] == "stopped")
+    await _wait_until(
+        lambda: any(e["tier"] == "refined" for e in harness.server.events_of_type("subtitle"))
+    )
 
     events = harness.server.events()
     stopped_index = next(
@@ -1787,7 +1793,7 @@ async def test_file_capture_eof_gets_the_same_drain_as_stop(tmp_path: Path) -> N
         for i, e in enumerate(events)
         if e.get("type") == "subtitle" and e.get("tier") == "refined"
     )
-    assert refined_index < stopped_index
+    assert stopped_index < refined_index
 
 
 # ---------------------------------------------------------------------------
@@ -1850,12 +1856,13 @@ async def test_full_raw_then_refined_flow_through_real_segmenter(tmp_path: Path)
 
 
 # ---------------------------------------------------------------------------
-# session-end drain (Directive ADR-7 amendment): stop/EOF wait for the REFINE
-# backlog before broadcasting `stopped`, bounded by STOP_DRAIN_TIMEOUT_SECONDS
+# session-end drain (Directive ADR-7 amendment; v1.1.1 reorder): stop/EOF
+# broadcast `stopped` immediately, then wait for the REFINE backlog (bounded
+# by STOP_DRAIN_TIMEOUT_SECONDS) so trailing refined subtitles still land
 # ---------------------------------------------------------------------------
 
 
-async def test_stop_drains_queued_refine_jobs_before_broadcasting_stopped(
+async def test_stop_broadcasts_stopped_immediately_and_trailing_refines_still_land(
     tmp_path: Path,
 ) -> None:
     harness = make_harness(tmp_path)
@@ -1866,6 +1873,12 @@ async def test_stop_drains_queued_refine_jobs_before_broadcasting_stopped(
     await pipeline._on_command(StartCmd(kind="device", index=0))
     await _wait_until(lambda: harness.server.events_of_type("status")[-1]["state"] == "running")
 
+    # gate the inference thread so both queued refines are still pending when
+    # stop lands -- makes the stopped-vs-refined ordering deterministic
+    gate = threading.Event()
+    started = threading.Event()
+    harness.asr.gate = gate
+    harness.asr.started_event = started
     for seq in range(2):
         marker = 5.0 + seq
         harness.asr.set_result_for_marker(
@@ -1877,9 +1890,18 @@ async def test_stop_drains_queued_refine_jobs_before_broadcasting_stopped(
         pipeline._enqueue_refine(
             _segment(seq, marker, t_start=float(seq), t_end=float(seq) + 1.0, final=True)
         )
+    assert started.wait(timeout=2.0)
 
     await pipeline._on_command(StopCmd())
     await _wait_until(lambda: harness.server.events_of_type("status")[-1]["state"] == "stopped")
+
+    gate.set()
+    await _wait_until(
+        lambda: len(
+            [e for e in harness.server.events_of_type("subtitle") if e["tier"] == "refined"]
+        )
+        == 2
+    )
 
     events = harness.server.events()
     stopped_index = next(
@@ -1891,8 +1913,8 @@ async def test_stop_drains_queued_refine_jobs_before_broadcasting_stopped(
         if e.get("type") == "subtitle" and e.get("tier") == "refined"
     ]
     assert len(refined_indices) == 2
-    assert all(i < stopped_index for i in refined_indices), (
-        "both refined events must precede the stopped status event"
+    assert all(i > stopped_index for i in refined_indices), (
+        "stopped broadcasts first; the drained refined events trail in after it"
     )
 
 
@@ -1919,12 +1941,56 @@ async def test_stop_drain_times_out_and_still_broadcasts_stopped(
     await _wait_until(
         lambda: harness.server.events_of_type("status")[-1]["state"] == "stopped", timeout=3.0
     )
-    # stopped was broadcast despite the stuck job; no refined subtitle was ever produced
+    # stopped was broadcast despite the stuck job (immediately, per the
+    # v1.1.1 reorder); no refined subtitle was ever produced, and the counter
+    # still shows the stuck job the shrunken drain timed out on
     assert harness.server.events_of_type("subtitle") == []
     with pipeline._jobs_lock:
-        assert pipeline._refine_outstanding == 1  # still stuck -- proves the timeout path fired
+        assert pipeline._refine_outstanding == 1
 
     harness.asr.gate.set()  # release the stuck job so its background thread can exit cleanly
+
+
+async def test_start_during_stop_drain_begins_a_new_session_immediately(
+    tmp_path: Path,
+) -> None:
+    """The v1.1.0 field bug: draining before the ``stopped`` broadcast held
+    state at "running" for the whole drain window (~17 s of queued LLM
+    refines), and every Start/Stop command in that window was silently
+    rejected. With the reorder, ``stopped`` lands in well under the untouched
+    30 s drain bound even with a stuck refine, a new session starts straight
+    through the still-draining predecessor (the drain aborts on the epoch
+    change), and the old session's stuck job cannot corrupt the new session's
+    accounting (epoch-guarded decrement)."""
+    harness = make_harness(tmp_path)
+    pipeline = harness.pipeline
+    await pipeline.start()
+    await _ensure_engines(harness)
+
+    await pipeline._on_command(StartCmd(kind="device", index=0))
+    await _wait_until(lambda: harness.server.events_of_type("status")[-1]["state"] == "running")
+
+    harness.asr.gate = threading.Event()
+    started = threading.Event()
+    harness.asr.started_event = started
+    pipeline._enqueue_refine(_segment(0, 7.0, t_start=0.0, t_end=1.0, final=True))
+    assert started.wait(timeout=2.0)
+
+    await pipeline._on_command(StopCmd())
+    await _wait_until(
+        lambda: harness.server.events_of_type("status")[-1]["state"] == "stopped", timeout=3.0
+    )
+
+    await pipeline._on_command(StartCmd(kind="device", index=0))
+    await _wait_until(
+        lambda: harness.server.events_of_type("status")[-1]["state"] == "running", timeout=3.0
+    )
+    assert len(harness.captures) == 2
+
+    harness.asr.gate.set()  # old job completes mid-new-session; decrement is epoch-skipped
+    await asyncio.sleep(0.1)
+    with pipeline._jobs_lock:
+        assert pipeline._refine_outstanding == 0
 
 
 async def test_stale_jobs_after_drain_timeout_do_not_leak_into_next_session(

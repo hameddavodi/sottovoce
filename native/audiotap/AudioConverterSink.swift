@@ -19,11 +19,17 @@
 //     each converted chunk reaches the parent immediately (≤ IO-cadence, well
 //     under the 100 ms budget). Nothing else writes to stdout. A short write or
 //     EINTR is retried; EPIPE (reader closed) → onBrokenPipe → clean shutdown.
-//   * Silence watchdog (plan §3.1): ≥ 10 s of all-zero output emits ONE stderr
-//     warning and never again; it NEVER exits (real silence is legitimate — a
-//     denied tap and a quiet Mac are indistinguishable without a private API).
+//   * Silence watchdog (plan §3.1): ≥ 10 s without a non-zero sample emits ONE
+//     stderr warning and never again; it NEVER exits (real silence is
+//     legitimate — a denied tap and a quiet Mac are indistinguishable without
+//     a private API). It runs on a dispatch TIMER (on the same ioQueue that
+//     delivers callbacks, so no locking) rather than inside the IO callback:
+//     tap-fed aggregates are demand-clocked on macOS 26 — total system silence
+//     means NO callbacks at all, so a callback-driven check would never fire
+//     in exactly the situation the watchdog exists for.
 //
-// Called only from the capture engine's ioQueue; single-threaded by contract.
+// process() is called only from the capture engine's ioQueue; the watchdog
+// timer is scheduled on that same queue — all state is queue-confined.
 
 import AVFoundation
 import Foundation
@@ -44,10 +50,11 @@ final class AudioConverterSink {
     /// its clean-shutdown path; capture is parent-death safety, not an error.
     var onBrokenPipe: (() -> Void)?
 
-    // Silence watchdog state.
+    // Silence watchdog state (confined to the ioQueue).
     private var lastNonSilentUptime: TimeInterval
     private var silenceWarned = false
     private let silenceThreshold: TimeInterval = 10
+    private var watchdogTimer: DispatchSourceTimer?
 
     init(inputFormat: AVAudioFormat, emitOutput: Bool) throws {
         self.inputFormat = inputFormat
@@ -65,6 +72,28 @@ final class AudioConverterSink {
         self.converter = converter
         self.sampleRateRatio = outputFormat.sampleRate / inputFormat.sampleRate
         self.lastNonSilentUptime = ProcessInfo.processInfo.systemUptime
+    }
+
+    deinit {
+        watchdogTimer?.cancel()
+    }
+
+    /// Start the silence watchdog on `queue` — MUST be the same queue that
+    /// delivers `process()` calls (the engine's ioQueue), which is what makes
+    /// the unlocked shared state safe.
+    func startWatchdog(on queue: DispatchQueue) {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 2, repeating: 2)
+        timer.setEventHandler { [weak self] in
+            guard let self, !self.silenceWarned else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - self.lastNonSilentUptime >= self.silenceThreshold {
+                logErr("no system audio flowing — check System Audio Recording permission")
+                self.silenceWarned = true
+            }
+        }
+        timer.resume()
+        watchdogTimer = timer
     }
 
     /// Convert one IO callback's worth of audio and emit it. No-ops on empty or
@@ -136,18 +165,11 @@ final class AudioConverterSink {
 
     // MARK: - Silence watchdog
 
+    /// Record signal presence; the timer in startWatchdog() does the warning.
     private func updateSilenceWatchdog(samples: UnsafePointer<Float>, count: Int) {
-        var hasSignal = false
         for index in 0..<count where samples[index] != 0 {
-            hasSignal = true
-            break
-        }
-        let now = ProcessInfo.processInfo.systemUptime
-        if hasSignal {
-            lastNonSilentUptime = now
-        } else if !silenceWarned && (now - lastNonSilentUptime) >= silenceThreshold {
-            logErr("no system audio flowing — check System Audio Recording permission")
-            silenceWarned = true
+            lastNonSilentUptime = ProcessInfo.processInfo.systemUptime
+            return
         }
     }
 }

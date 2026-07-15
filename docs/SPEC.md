@@ -92,9 +92,14 @@ ffmpeg 8 (avfoundation).
   services any pending RAW inline every few tokens before resuming, so a queued
   RAW waits only ~prefill + a few tokens; a CONTROL (fallback switch) or SHUTDOWN
   arriving mid-refine abandons it cleanly (nothing emitted for that seq — its raw
-  subtitle is already shown); (b) session end drains the remaining FINAL/REFINE
-  backlog (bounded by STOP_DRAIN_TIMEOUT_SECONDS = 30 s) BEFORE broadcasting
-  `status: stopped`, so refined subtitles always land.
+  subtitle is already shown); (b) session end broadcasts
+  `status: stopped` IMMEDIATELY when capture ends, then drains the remaining
+  FINAL/REFINE backlog (bounded by STOP_DRAIN_TIMEOUT_SECONDS = 30 s), so
+  refined subtitles for the ended session still land — trailing in after
+  `stopped`, keyed by seq (v1.1.1 amendment: the pre-1.1.1 drain-first order
+  held state at "running" for up to ~17 s of queued refines, during which
+  every start/stop command was silently rejected; the drain aborts early if a
+  new session takes over).
 - **ADR-8 State ownership**: UI settings (font size, dual mode, theme, click-through)
   live in the frontend via tauri-plugin-store (`settings.json`). The glossary lives
   at `~/Library/Application Support/SottoVoce/glossary.json`, written by the

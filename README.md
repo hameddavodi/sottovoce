@@ -66,6 +66,10 @@ SottoVoce runs as a menu-bar (tray) app.
   prompt (attributed to SottoVoce) — grant it and English subtitles flow. You
   keep hearing the meeting normally; nothing is routed away from your speakers.
   See [Troubleshooting](#troubleshooting) if the prompt is missed or denied.
+  - **Captioning a browser meeting or media** (Google Meet/YouTube in Chrome,
+    Safari, etc.): audio playing in a browser is part of the system audio mix,
+    so switch the source to **System audio** in Settings — Mic mode only hears
+    your microphone, not the browser tab's sound.
 - **System-audio via BlackHole (macOS 14.0–14.3 fallback)**: on macOS versions
   older than 14.4, the native tap is unavailable, so system-audio capture falls
   back to [BlackHole](#model-licenses--third-party-tools). Open the in-app setup

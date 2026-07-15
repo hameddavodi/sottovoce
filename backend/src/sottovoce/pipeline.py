@@ -58,14 +58,21 @@ ADR-7 amendment (Directive-ruled, real-world starvation + latency fixes):
     REFINE is held for a short grace window first, giving that RAW a chance to
     jump the queue (see ``_next_actionable_job``).
   * "stop-drain": session end (StopCmd, capture EOF, or a mid-session capture
-    crash) drains any outstanding REFINE jobs for that session, bounded by
-    STOP_DRAIN_TIMEOUT_SECONDS, before broadcasting status ``stopped`` (RAW jobs
-    are NOT dropped here -- real-world e2e finding: dropping them raced the
-    segmenter's own EOF flush(), which enqueues a REFINE for the very segment
-    whose last RAW partial might still be queued, producing a `refined` event
-    with no prior `raw`. RAW is cheap and still generally outranks REFINE, so
-    leaving it to drain naturally costs little); SIGTERM/SIGINT shutdown skips
-    this drain entirely and stays fast (see ``_handle_capture_ended``/``shutdown``).
+    crash) broadcasts status ``stopped`` IMMEDIATELY, then drains any
+    outstanding REFINE jobs for that session, bounded by
+    STOP_DRAIN_TIMEOUT_SECONDS -- refined subtitles for the ended session
+    trail in after ``stopped``, keyed by seq like any other subtitle.
+    (v1.1.0 field finding: draining before the broadcast held state at
+    "running" for up to ~17 s of queued LLM refines, during which every
+    Start/Stop command was silently rejected -- "the buttons don't work".)
+    RAW jobs are NOT dropped here -- real-world e2e finding: dropping them
+    raced the segmenter's own EOF flush(), which enqueues a REFINE for the
+    very segment whose last RAW partial might still be queued, producing a
+    `refined` event with no prior `raw`. RAW is cheap and still generally
+    outranks REFINE, so leaving it to drain naturally costs little. The drain
+    aborts early when a new session takes over (epoch change); SIGTERM/SIGINT
+    shutdown skips it entirely and stays fast (see
+    ``_handle_capture_ended``/``shutdown``).
 """
 
 import asyncio
@@ -775,6 +782,14 @@ class Pipeline:
         if capture.error is not None:
             await self._broadcast(error_event("capture_failed", capture.error))
         if self._state == "running":
+            # ``stopped`` broadcasts the moment capture ends: capture is
+            # already dead here, and holding state at "running" through the
+            # drain below (up to ~17 s of queued LLM refines) made the UI
+            # silently reject every Start/Stop command for that window
+            # (v1.1.0 field finding). Refined subtitles for the ended session
+            # trail in after ``stopped`` -- same accepted Directive class as
+            # the stray late RAW.
+            await self._set_state("stopped")
             if not self._shutting_down:
                 # Session end (StopCmd, capture EOF, or a mid-session capture
                 # crash -- all three funnel through here): the segmenter's own
@@ -783,7 +798,7 @@ class Pipeline:
                 # runs synchronously, before the threadsafe callback fires), so
                 # draining just means waiting for the inference thread to work
                 # through whatever REFINE jobs are still outstanding for this
-                # session.
+                # session, keeping their delivery observable and bounded.
                 #
                 # Deliberately does NOT also drop pending RAW jobs here (an
                 # earlier version did, reasoning "their value is gone" --
@@ -798,7 +813,6 @@ class Pipeline:
                 # is simply abandoned like any other queued work at shutdown
                 # -- a stray late RAW after `stopped` is accepted (Directive).
                 await self._drain_refine_backlog()
-            await self._set_state("stopped")
 
     # -- state / broadcasting --------------------------------------------------
 
@@ -827,10 +841,10 @@ class Pipeline:
         event loop, and a REFINE job's subtitle broadcast is *also* only
         scheduled (fire-and-forget, via ``_broadcast_threadsafe``) rather than
         awaited to completion. If the counter hit zero directly on this thread,
-        the drain could observe "no refine jobs outstanding" and let
-        ``stopped`` broadcast *before* the loop has actually gotten around to
-        running the still-queued broadcast callback for this job's subtitle --
-        reordering it after ``stopped``. Scheduling the decrement through the
+        the drain could observe "no refine jobs outstanding" and return before
+        the loop has actually gotten around to running the still-queued
+        broadcast callback for this job's subtitle -- letting session teardown
+        outrun the delivery it exists to wait for. Scheduling the decrement through the
         loop too (submitted strictly after the broadcast, from this same
         thread) relies on ``call_soon_threadsafe``'s FIFO ordering to
         guarantee the broadcast is always applied first.
@@ -1000,15 +1014,21 @@ class Pipeline:
         self._inference_thread = None
 
     async def _drain_refine_backlog(self) -> None:
-        """Wait for every outstanding REFINE job to finish, bounded by
-        STOP_DRAIN_TIMEOUT_SECONDS (SPEC ADR-7 amendment: session end must not
-        broadcast ``stopped`` while a FINAL transcription/refine is still in
-        flight, but must not hang forever on a stuck engine either)."""
+        """Wait for the ended session's outstanding REFINE jobs to finish,
+        bounded by STOP_DRAIN_TIMEOUT_SECONDS (SPEC ADR-7 amendment: session
+        end must keep trailing FINAL transcription/refine delivery observable
+        and bounded, but must not hang forever on a stuck engine). Runs after
+        ``stopped`` has already broadcast; aborts early when a new session
+        takes over (epoch change) -- the counter then tracks the NEW session's
+        jobs, which are that session's own stop-drain's business."""
         deadline = time.monotonic() + STOP_DRAIN_TIMEOUT_SECONDS
+        with self._jobs_lock:
+            entry_epoch = self._session_epoch
         while True:
             with self._jobs_lock:
                 remaining = self._refine_outstanding
-            if remaining == 0:
+                epoch = self._session_epoch
+            if remaining == 0 or epoch != entry_epoch:
                 return
             if time.monotonic() >= deadline:
                 logger.warning(

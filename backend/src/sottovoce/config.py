@@ -31,7 +31,7 @@ ASR_REPO: Final = "mlx-community/whisper-large-v3-turbo-8bit"
 LLM_REPO: Final = "mlx-community/Qwen3-4B-Instruct-2507-4bit"
 LLM_FALLBACK_REPO: Final = "mlx-community/Llama-3.2-3B-Instruct-4bit"
 
-VERSION: Final = "1.1.0"
+VERSION: Final = "1.1.1"
 
 
 def app_support_dir() -> Path:

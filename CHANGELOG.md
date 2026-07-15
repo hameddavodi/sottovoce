@@ -5,6 +5,29 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-07-15
+
+### Fixed
+
+- **Start/Stop buttons unresponsive after stopping a session**: session end now
+  broadcasts `status: stopped` immediately when capture ends, then drains the
+  remaining FINAL/REFINE backlog in the background (still bounded by
+  `STOP_DRAIN_TIMEOUT_SECONDS = 30 s`). Previously the drain ran *before* the
+  broadcast, holding state at "running" for up to ~17 s of queued LLM refines,
+  during which every Start/Stop command was silently rejected. Refined subtitles
+  for the ended session still land, trailing in after `stopped`, and a new
+  session can start straight through a still-draining predecessor (the drain
+  aborts on the session epoch change).
+- **Silence watchdog never fired on a fully silent Mac**: the "no system audio
+  flowing — check permission" warning is now driven by a dispatch timer on the
+  capture ioQueue instead of the IO callback. On macOS 26 tap-fed aggregates are
+  demand-clocked — total system silence delivers no callbacks at all, so the
+  old callback-driven check could never fire in exactly the case it exists for.
+- **System-audio probe false negatives**: `--probe` no longer reports failure
+  when a healthy, fully permitted tap simply observes no IO cycle within 5 s
+  (the system was silent). The verdict now keys off successful graph
+  construction; an observed cycle upgrades the pass to a confirmed cycle.
+
 ## [1.1.0] - 2026-07-14
 
 ### Added
