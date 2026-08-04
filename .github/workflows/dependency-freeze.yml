@@ -1,0 +1,95 @@
+name: dependency-freeze
+
+# Emergency gate — Shai-Hulud npm worm, Aug 4 2026 "keyv" campaign.
+# 1) Freeze: fails any push/PR that changes package.json or a lockfile before
+#    2026-08-07T00:00:00Z, so no dependency upgrades land while the attack is
+#    active (the committed lockfile stays the source of truth, AISMA §7.4).
+# 2) Scan: fails if any lockfile resolves a known-malicious version from the
+#    Datadog IOC list. This check stays useful after the freeze ends.
+# Wired as a required status check on the protected branch where the plan
+# allows it; remove the freeze step (not the scan) once the alert is over.
+
+on:
+  pull_request:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  dependency-freeze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout (full history to diff against the base)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Gate · dependency freeze (until 2026-08-07 00:00 UTC)
+        run: |
+          END=$(date -ud '2026-08-07T00:00:00Z' +%s)
+          if [ "$(date -u +%s)" -ge "$END" ]; then
+            echo 'Freeze window over - gate passes.'
+            exit 0
+          fi
+          if [ "${{ github.event_name }}" = 'pull_request' ]; then
+            git fetch -q origin '${{ github.base_ref }}' || true
+            RANGE='origin/${{ github.base_ref }}...HEAD'
+          else
+            BEFORE='${{ github.event.before }}'
+            if [ "$BEFORE" != '0000000000000000000000000000000000000000' ] && git cat-file -e "$BEFORE" 2>/dev/null; then
+              RANGE="$BEFORE..HEAD"
+            else
+              RANGE='HEAD~1..HEAD'
+            fi
+          fi
+          CHANGED=$(git diff --name-only "$RANGE" | grep -E '(^|/)(package\.json|package-lock\.json|pnpm-lock\.ya?ml|yarn\.lock|bun\.lock)$' || true)
+          if [ -n "$CHANGED" ]; then
+            echo '::error::Dependency files changed during the npm supply-chain freeze (Shai-Hulud worm, until 2026-08-07T00:00:00Z). No installs or upgrades until the freeze is lifted.'
+            echo "$CHANGED"
+            exit 1
+          fi
+          echo 'No dependency file changes - gate passes.'
+
+      - name: Gate · lockfile scan for known-malicious versions
+        run: |
+          curl -sSf --retry 3 -o /tmp/iocs.csv \
+            'https://raw.githubusercontent.com/DataDog/indicators-of-compromise/keyv-campaign/keyv-campaign/malicious-packages.csv' \
+          || curl -sSf --retry 3 -o /tmp/iocs.csv \
+            'https://raw.githubusercontent.com/DataDog/indicators-of-compromise/main/keyv-campaign/malicious-packages.csv' \
+          || { echo '::warning::Could not fetch the IOC list - scan skipped.'; exit 0; }
+          python3 - <<'PYEOF'
+          import csv, json, os, re, sys
+          bad = {}
+          for row in csv.DictReader(open('/tmp/iocs.csv')):
+              if row.get('ecosystem') != 'npm':
+                  continue
+              bad[row['package']] = {v.strip() for v in row['versions'].split('|')}
+          hits = []
+          for dirpath, dirnames, filenames in os.walk('.'):
+              dirnames[:] = [d for d in dirnames if d not in ('node_modules', '.git')]
+              for fn in filenames:
+                  full = os.path.join(dirpath, fn)
+                  try:
+                      if fn == 'package-lock.json':
+                          d = json.load(open(full))
+                          for key, meta in (d.get('packages') or {}).items():
+                              if not key:
+                                  continue
+                              name = meta.get('name') or key.split('node_modules/')[-1]
+                              if name in bad and meta.get('version') in bad[name]:
+                                  hits.append(name + '@' + meta.get('version') + ' in ' + full)
+                      elif fn in ('pnpm-lock.yaml', 'yarn.lock', 'bun.lock'):
+                          text = open(full, encoding='utf-8', errors='ignore').read()
+                          for name, ver in set(re.findall(r"/?((?:@[\w.-]+/)?[\w.-]+)@(\d[\w.\-+]*)", text)):
+                              if name in bad and ver in bad[name]:
+                                  hits.append(name + '@' + ver + ' in ' + full)
+                  except Exception:
+                      pass
+          if hits:
+              print('::error::Known-malicious package versions resolved in lockfiles (Shai-Hulud):')
+              print('\n'.join(hits))
+              sys.exit(1)
+          print('Lockfiles clean against the IOC list.')
+          PYEOF
